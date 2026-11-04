@@ -45,6 +45,30 @@ Reset the power of system between each test.
     sudo ./usb-test-mode -a
     ```
 
+## Options
+Anything not given on the command line is asked interactively, so the tool can also be used in scripts.
+
+| Option | Description |
+| --- | --- |
+| `-l`, `--list` | List USB hubs and exit (root is not required). |
+| `-d`, `--device VID:PID` | Select the hub by vendor/product ID (hex, same as `lsusb`). Fails if more than one hub matches. |
+| `-s`, `--address BUS:ADDR` | Select the hub by bus number and device address (decimal, same as `lsusb -s`). |
+| `-p`, `--port N` | Port to put into test mode. |
+| `-m`, `--mode N` | USB 2.0 test mode: `1`=J, `2`=K, `3`=SE0 NAK, `4`=Packet, `5`=Force Enable. Ignored for USB 3.0 hubs. |
+| `-a`, `--auto` | Set all ports of the hub, from the highest to 1. Cannot be combined with `-p`. |
+| `-y`, `--yes` | Skip the confirmation prompt. |
+
+Examples:
+```bash
+./usb-test-mode -l                         # list hubs
+sudo ./usb-test-mode -s 1:3 -p 2 -m 4 -y   # Packet test on port 2 of Bus 1 Addr 3
+sudo ./usb-test-mode -d 05e3:0610 -a -y    # all ports of the hub 05e3:0610
+```
+
+Before applying the test, the tool lists the devices connected below the selected hub.
+Entering test mode may disconnect them (keyboard, network adapter, ...), and the hub only leaves test mode after a system reset.
+The confirmation prompt is shown only when running in a terminal; use `-y` to skip it.
+
 # FAQ
 - Which test case should I use.  
     Generally suggest using `Packet`.

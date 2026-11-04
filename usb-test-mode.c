@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include <stdint.h>
 #include <string.h>
+#include <ctype.h>
 #include <libusb.h>
 #include <unistd.h>
 #include <stdbool.h>
@@ -26,7 +27,6 @@
 #define HUB_DESC_USB2       0x29
 #define HUB_DESC_USB3       0x2A
 #define HUB_DESC_MIN_LEN    3       // up to and including bNbrPorts
-#define HUB_MAX_PORTS       255
 
 // Port features
 #define FEAT_PORT_LINK_STATE 0x05
@@ -52,14 +52,27 @@ typedef struct {
 static void print_usage(const char *bin_name) {
     printf("Usage: sudo %s [OPTIONS]\n\n", bin_name);
     printf("Options:\n");
-    printf("  -a, --auto      Enable auto mode (sets all ports of the hub, high to low)\n");
-    printf("  -h, --help      Display this help menu\n\n");
+    printf("  -l, --list           List USB hubs and exit (root not required)\n");
+    printf("  -d, --device VID:PID Select the hub by vendor/product ID (hex, as in lsusb)\n");
+    printf("  -s, --address BUS:ADDR\n");
+    printf("                       Select the hub by bus number and device address (decimal)\n");
+    printf("  -p, --port N         Port to put into test mode\n");
+    printf("  -m, --mode N         USB 2.0 test mode (1:J, 2:K, 3:SE0, 4:Packet, 5:Force)\n");
+    printf("                       Ignored for USB 3.0 hubs (always Compliance Mode)\n");
+    printf("  -a, --auto           Auto mode: set all ports of the hub, high to low\n");
+    printf("  -y, --yes            Do not ask for confirmation\n");
+    printf("  -h, --help           Display this help menu\n\n");
+    printf("Anything not given on the command line is asked interactively.\n\n");
     printf("Description:\n");
     printf("  1. Lists USB hubs sorted by Bus and Address.\n");
     printf("  2. In Auto Mode, USB 3.0 hubs enter Compliance Mode,\n");
-    printf("     and USB 2.0 hubs enter Packet Test Mode.\n");
+    printf("     and USB 2.0 hubs enter Packet Test Mode (unless -m is given).\n");
     printf("  3. Ports are initialized from High (N) to Low (1),\n");
-    printf("     where N is the port count reported by the hub.\n");
+    printf("     where N is the port count reported by the hub.\n\n");
+    printf("Examples:\n");
+    printf("  sudo %s -l\n", bin_name);
+    printf("  sudo %s -s 1:3 -p 2 -m 4 -y\n", bin_name);
+    printf("  sudo %s -d 05e3:0610 -a -y\n", bin_name);
 }
 
 /* --- Utility Functions --- */
@@ -78,6 +91,44 @@ static int compare_devices(const void *a, const void *b) {
     return devA->addr - devB->addr;
 }
 
+// Parse a whole string as an unsigned number (no sign, no trailing garbage).
+static bool parse_ulong(const char *s, int base, unsigned long max,
+                        char **end, unsigned long *out) {
+    if (!isxdigit((unsigned char)*s))
+        return false;
+    unsigned long v = strtoul(s, end, base);
+    if (*end == s || v > max)
+        return false;
+    *out = v;
+    return true;
+}
+
+// Parse "A:B" with the given base. Both values must be <= max.
+static bool parse_pair(const char *s, int base, unsigned long max,
+                       unsigned long *a, unsigned long *b) {
+    char *end;
+
+    if (!parse_ulong(s, base, max, &end, a) || *end != ':')
+        return false;
+    s = end + 1;
+    if (!parse_ulong(s, base, max, &end, b) || *end != '\0')
+        return false;
+    return true;
+}
+
+// Parse a command line integer argument within [min, max].
+static bool parse_int_arg(const char *s, const char *what, int min, int max, int *out) {
+    char *end;
+    unsigned long v;
+
+    if (!parse_ulong(s, 10, (unsigned long)max, &end, &v) || *end != '\0' || (int)v < min) {
+        fprintf(stderr, "Error: invalid %s '%s' (expected %d-%d).\n", what, s, min, max);
+        return false;
+    }
+    *out = (int)v;
+    return true;
+}
+
 // Read an integer from stdin. Returns false on invalid input or out of range.
 static bool read_int(const char *what, int min, int max, int *out) {
     int v;
@@ -91,6 +142,85 @@ static bool read_int(const char *what, int min, int max, int *out) {
         return false;
     }
     *out = v;
+    return true;
+}
+
+static void print_hub_table(const DeviceInfo *hubs, int nhubs) {
+    printf("\n%-4s %-10s %-10s %-15s %-10s\n", "ID", "Bus", "Address", "VID:PID", "Protocol");
+    printf("---------------------------------------------------\n");
+    for (int i = 0; i < nhubs; i++) {
+        printf("[%2d] Bus %03u    Addr %03u    %04x:%04x       USB %d.0\n",
+               i, hubs[i].bus, hubs[i].addr,
+               hubs[i].desc.idVendor, hubs[i].desc.idProduct,
+               is_usb3(&hubs[i].desc) ? 3 : 2);
+    }
+}
+
+// Find a hub by VID:PID or bus:address. Returns the index, or -1 (message printed).
+static int find_hub(const DeviceInfo *hubs, int nhubs, bool by_vidpid,
+                    unsigned long a, unsigned long b) {
+    int found = -1, matches = 0;
+
+    for (int i = 0; i < nhubs; i++) {
+        bool hit = by_vidpid ? (hubs[i].desc.idVendor == a && hubs[i].desc.idProduct == b)
+                             : (hubs[i].bus == a && hubs[i].addr == b);
+        if (hit) {
+            if (found < 0)
+                found = i;
+            matches++;
+        }
+    }
+
+    if (matches == 0) {
+        if (by_vidpid)
+            fprintf(stderr, "Error: no USB hub matches VID:PID %04lx:%04lx. "
+                            "Use --list to see available hubs.\n", a, b);
+        else
+            fprintf(stderr, "Error: no USB hub matches bus %lu address %lu. "
+                            "Use --list to see available hubs.\n", a, b);
+        return -1;
+    }
+    if (matches > 1) {
+        fprintf(stderr, "Error: %d hubs match VID:PID %04lx:%04lx. Use --address BUS:ADDR instead.\n",
+                matches, a, b);
+        return -1;
+    }
+    return found;
+}
+
+// Warn that the test may disconnect devices below the hub and ask to continue.
+static bool confirm_disruption(libusb_device **list, ssize_t cnt,
+                               const DeviceInfo *hub, bool assume_yes) {
+    int children = 0;
+
+    for (ssize_t i = 0; i < cnt; i++) {
+        if (libusb_get_parent(list[i]) != hub->dev)
+            continue;
+
+        struct libusb_device_descriptor d;
+        if (libusb_get_device_descriptor(list[i], &d) != 0)
+            continue;
+        if (children == 0)
+            printf("\nWARNING: entering test mode may disconnect the devices below this hub\n"
+                   "(keyboard, mouse, network adapter, storage...):\n");
+        printf("  - Bus %03u Addr %03u  %04x:%04x\n", libusb_get_bus_number(list[i]),
+               libusb_get_device_address(list[i]), d.idVendor, d.idProduct);
+        children++;
+    }
+    if (children == 0)
+        printf("\nNote: the hub can only leave test mode by resetting the system.\n");
+
+    // Never block scripts: only ask when a person is at the terminal.
+    if (assume_yes || !isatty(STDIN_FILENO))
+        return true;
+
+    char c = 0;
+    printf("Continue? [y/N]: ");
+    fflush(stdout);
+    if (scanf(" %c", &c) != 1 || (c != 'y' && c != 'Y')) {
+        printf("Aborted.\n");
+        return false;
+    }
     return true;
 }
 
@@ -135,28 +265,72 @@ int main(int argc, char **argv) {
     libusb_device **dev_list = NULL;
     libusb_device_handle *handle = NULL;
     DeviceInfo *hubs = NULL;
-    bool auto_mode = false;
     int rc = EXIT_FAILURE;
     int opt;
 
+    // Options
+    bool auto_mode = false, list_only = false, assume_yes = false;
+    bool by_vidpid = false, by_addr = false;
+    unsigned long sel_a = 0, sel_b = 0;
+    int opt_port = 0, opt_mode = 0;      // 0 = not given
+
     printf("Software Version: %s\n", GIT_REVISION);
 
-    // Command line parsing
     static const struct option long_options[] = {
-        {"auto", no_argument, 0, 'a'},
-        {"help", no_argument, 0, 'h'},
+        {"auto",    no_argument,       0, 'a'},
+        {"list",    no_argument,       0, 'l'},
+        {"device",  required_argument, 0, 'd'},
+        {"address", required_argument, 0, 's'},
+        {"port",    required_argument, 0, 'p'},
+        {"mode",    required_argument, 0, 'm'},
+        {"yes",     no_argument,       0, 'y'},
+        {"help",    no_argument,       0, 'h'},
         {0, 0, 0, 0}
     };
 
-    while ((opt = getopt_long(argc, argv, "ah", long_options, NULL)) != -1) {
+    while ((opt = getopt_long(argc, argv, "ald:s:p:m:yh", long_options, NULL)) != -1) {
         switch (opt) {
             case 'a': auto_mode = true; break;
+            case 'l': list_only = true; break;
+            case 'y': assume_yes = true; break;
+            case 'd':
+                if (!parse_pair(optarg, 16, 0xFFFF, &sel_a, &sel_b)) {
+                    fprintf(stderr, "Error: invalid VID:PID '%s' (expected hex, e.g. 05e3:0610).\n", optarg);
+                    return EXIT_FAILURE;
+                }
+                by_vidpid = true;
+                break;
+            case 's':
+                if (!parse_pair(optarg, 10, 255, &sel_a, &sel_b)) {
+                    fprintf(stderr, "Error: invalid BUS:ADDR '%s' (expected decimal, e.g. 1:3).\n", optarg);
+                    return EXIT_FAILURE;
+                }
+                by_addr = true;
+                break;
+            case 'p':
+                if (!parse_int_arg(optarg, "port", 1, 255, &opt_port))
+                    return EXIT_FAILURE;
+                break;
+            case 'm':
+                if (!parse_int_arg(optarg, "mode", TEST_J, TEST_FORCE_ENABLE, &opt_mode))
+                    return EXIT_FAILURE;
+                break;
             case 'h': print_usage(argv[0]); return EXIT_SUCCESS;
             default:  print_usage(argv[0]); return EXIT_FAILURE;
         }
     }
 
-    if (geteuid() != 0) {
+    if (by_vidpid && by_addr) {
+        fprintf(stderr, "Error: --device and --address cannot be used together.\n");
+        return EXIT_FAILURE;
+    }
+    if (auto_mode && opt_port) {
+        fprintf(stderr, "Error: --auto and --port cannot be used together.\n");
+        return EXIT_FAILURE;
+    }
+
+    // Listing only reads descriptors, so it works without root.
+    if (!list_only && geteuid() != 0) {
         fprintf(stderr, "Error: Root privileges required. Please use sudo.\n");
         return EXIT_FAILURE;
     }
@@ -198,26 +372,34 @@ int main(int argc, char **argv) {
 
     if (nhubs == 0) {
         printf("No USB hubs found.\n");
-        rc = EXIT_SUCCESS;
+        rc = list_only ? EXIT_SUCCESS : EXIT_FAILURE;
         goto out;
     }
 
     // List hubs by sequence of bus and address
     qsort(hubs, nhubs, sizeof(DeviceInfo), compare_devices);
 
-    printf("\n%-4s %-10s %-10s %-15s %-10s\n", "ID", "Bus", "Address", "VID:PID", "Protocol");
-    printf("---------------------------------------------------\n");
-    for (int i = 0; i < nhubs; i++) {
-        printf("[%2d] Bus %03u    Addr %03u    %04x:%04x       USB %d.0\n",
-               i, hubs[i].bus, hubs[i].addr,
-               hubs[i].desc.idVendor, hubs[i].desc.idProduct,
-               is_usb3(&hubs[i].desc) ? 3 : 2);
+    if (list_only) {
+        print_hub_table(hubs, nhubs);
+        rc = EXIT_SUCCESS;
+        goto out;
     }
 
+    // Select the hub: from the command line, or interactively
     int selection;
-    printf("\nSelect hub ID (0-%d): ", nhubs - 1);
-    if (!read_int("Hub ID", 0, nhubs - 1, &selection))
-        goto out;
+    if (by_vidpid || by_addr) {
+        selection = find_hub(hubs, nhubs, by_vidpid, sel_a, sel_b);
+        if (selection < 0)
+            goto out;
+    } else {
+        print_hub_table(hubs, nhubs);
+        printf("\nSelect hub ID (0-%d): ", nhubs - 1);
+        if (!read_int("Hub ID", 0, nhubs - 1, &selection))
+            goto out;
+    }
+    printf("Selected hub: Bus %03u Addr %03u %04x:%04x\n", hubs[selection].bus,
+           hubs[selection].addr, hubs[selection].desc.idVendor,
+           hubs[selection].desc.idProduct);
 
     err = libusb_open(hubs[selection].dev, &handle);
     if (err != 0) {
@@ -235,16 +417,25 @@ int main(int argc, char **argv) {
     }
     printf("Hub reports %d port(s).\n", nports);
 
+    if (opt_port > nports) {
+        fprintf(stderr, "Error: port %d is out of range (1-%d).\n", opt_port, nports);
+        goto out;
+    }
+
     int test_mode;
     uint16_t wValue;
 
     // Determine Protocol and Mode
     if (usb3) {
+        if (opt_mode)
+            fprintf(stderr, "Note: --mode is ignored for USB 3.0 hubs (Compliance Mode is used).\n");
         test_mode = LINK_COMPLIANCE_MODE;
         wValue = FEAT_PORT_LINK_STATE;
     } else {
         wValue = FEAT_PORT_TEST;
-        if (auto_mode) {
+        if (opt_mode) {
+            test_mode = opt_mode;
+        } else if (auto_mode) {
             test_mode = TEST_PACKET;
         } else {
             printf("Select USB 2.0 Mode (1:J, 2:K, 3:SE0, 4:Packet, 5:Force): ");
@@ -252,6 +443,16 @@ int main(int argc, char **argv) {
                 goto out;
         }
     }
+
+    int target_port = opt_port;
+    if (!auto_mode && !target_port) {
+        printf("Enter Port (1-%d): ", nports);
+        if (!read_int("Port", 1, nports, &target_port))
+            goto out;
+    }
+
+    if (!confirm_disruption(dev_list, cnt, &hubs[selection], assume_yes))
+        goto out;
 
     int failures = 0;
 
@@ -262,11 +463,6 @@ int main(int argc, char **argv) {
                 failures++;
         }
     } else {
-        int target_port;
-
-        printf("Enter Port (1-%d): ", nports);
-        if (!read_int("Port", 1, nports, &target_port))
-            goto out;
         if (set_usb_test_mode(handle, test_mode, target_port, wValue) < 0)
             failures++;
     }
