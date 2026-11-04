@@ -1,4 +1,4 @@
-# Copyright (c) 2026 innodisk Crop.
+# Copyright (c) 2026 innodisk Corp.
 #
 # This software is released under the MIT License.
 # https://opensource.org/licenses/MIT
