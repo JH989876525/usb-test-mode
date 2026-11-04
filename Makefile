@@ -1,24 +1,28 @@
 # Copyright (c) 2026 innodisk Crop.
-# 
+#
 # This software is released under the MIT License.
 # https://opensource.org/licenses/MIT
 
 # --- Variables ---
-# Use standard names (TARGET instead of TARGRT)
-TARGET     := usb-test-mode
-PKG_CONFIG := $(OECORE_NATIVE_SYSROOT)/usr/bin/pkg-config
+TARGET       := usb-test-mode
+PKG_CONFIG   ?= pkg-config
 
-GIT_HASH := $(shell git rev-parse --short HEAD)
-GIT_DIRTY := $(shell git diff --quiet || echo "-dirty")
+# Can be overridden by the caller (e.g. the Yocto recipe has no .git directory)
+GIT_REVISION ?= $(shell git describe --always --dirty 2>/dev/null || echo unknown)
 
-# Dynamically find source and object files
-SRCS       := $(TARGET).c
-OBJS       := $(SRCS:.c=.o)
+PREFIX       ?= /usr
+BINDIR       ?= $(PREFIX)/bin
 
-# Flags
-# Use := for simple expansion to improve performance
-CFLAGS     += -O2 $(shell $(PKG_CONFIG) --cflags libusb-1.0) -DGIT_REVISION=\"$(GIT_HASH)$(GIT_DIRTY)\"
-LDFLAGS    += -Wl,--hash-style=both $(shell $(PKG_CONFIG) --libs libusb-1.0)
+SRCS         := $(TARGET).c
+OBJS         := $(SRCS:.c=.o)
+DEPS         := $(OBJS:.o=.d)
+
+# Flags: append (never override) so values from the environment
+# (e.g. Yocto's CFLAGS/CPPFLAGS/LDFLAGS) are preserved.
+CFLAGS       ?= -O2
+CFLAGS       += -Wall -Wextra
+CPPFLAGS     += $(shell $(PKG_CONFIG) --cflags libusb-1.0) -DGIT_REVISION=\"$(GIT_REVISION)\"
+LDFLAGS      += $(shell $(PKG_CONFIG) --libs libusb-1.0)
 
 # --- Rules ---
 
@@ -28,13 +32,18 @@ all: $(TARGET)
 $(TARGET): $(OBJS)
 	$(CC) $(OBJS) -o $@ $(LDFLAGS)
 
-# Pattern rule for object files
+# Pattern rule for object files (-MMD -MP tracks header dependencies)
 %.o: %.c
-	$(CC) $(CFLAGS) -c $< -o $@
+	$(CC) $(CPPFLAGS) $(CFLAGS) -MMD -MP -c $< -o $@
 
-# Standard clean
+install: $(TARGET)
+	install -d $(DESTDIR)$(BINDIR)
+	install -m 0755 $(TARGET) $(DESTDIR)$(BINDIR)/$(TARGET)
+
 clean:
-	rm -f $(OBJS) $(TARGET)
+	rm -f $(OBJS) $(DEPS) $(TARGET)
+
+-include $(DEPS)
 
 # --- Special Targets ---
-.PHONY: all clean
+.PHONY: all install clean

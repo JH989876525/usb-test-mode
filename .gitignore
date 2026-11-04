@@ -1,3 +1,4 @@
 .vscode
 usb-test-mode
 usb-test-mode.o
+*.d

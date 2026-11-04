@@ -6,7 +6,7 @@ SECTION = "utils"
 LICENSE = "MIT"
 LIC_FILES_CHKSUM = "file://LICENSE;md5=39c0045a7d20c7472371214084c1938c"
 
-DEPENDS = "libusb1 make"
+DEPENDS = "libusb1"
 
 PV = "1.0+git${SRCPV}"
 SRC_URI = "git://git@github.com/JH989876525/usb-test-mode.git;branch=main;protocol=ssh"
@@ -18,28 +18,12 @@ inherit pkgconfig
 
 GIT_REVISION = "${@d.getVar('SRCREV')[:7]}"
 
-EXTRA_OEMAKE += '\
-                CFLAGS+="${CFLAGS} ${CPPFLAGS} -I${RECIPE_SYSROOT}/usr/include/libusb-1.0 -include ${S}/git_revision.h" \
-                LDFLAGS+="${LDFLAGS} -lusb-1.0" \
-                '
-
-do_configure() {
-   :
-}
-
-do_compile:prepend() {
-                echo "#define GIT_REVISION \"${GIT_REVISION}\"" > "${S}/git_revision.h"
-}
-
-do_compile() {
-    oe_runmake
-}
+# The Makefile appends to CFLAGS/CPPFLAGS/LDFLAGS from the environment and
+# gets libusb flags via pkg-config, so only the revision needs to be passed.
+EXTRA_OEMAKE += "GIT_REVISION=${GIT_REVISION}"
 
 do_install() {
-    install -d "${D}${bindir}"
-    install -m 0755 "${S}/usb-test-mode" "${D}${bindir}"
+    oe_runmake install DESTDIR="${D}" BINDIR="${bindir}"
 }
-
-RDEPENDS:${PN} += "bash perl"
 
 BBCLASSEXTEND = "native nativesdk"
