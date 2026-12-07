@@ -1,0 +1,70 @@
+.\" Copyright (c) 2026 innodisk Corp.
+.\" This software is released under the MIT License.
+.TH USB-TEST-MODE 1 "" "usb-test-mode" "User Commands"
+.SH NAME
+usb-test-mode \- put USB 2.0 / USB 3.0 hub ports into compliance test mode
+.SH SYNOPSIS
+.B usb-test-mode
+[\fIOPTIONS\fR]
+.SH DESCRIPTION
+Sends the hub class SetPortFeature request that makes a hub port enter a USB
+test mode (USB 2.0) or Compliance Mode (USB 3.0), so that the signal can be
+checked for compliance. Anything not given on the command line is asked
+interactively.
+.PP
+A USB 2.0 hub leaves test mode only after a power cycle of the system. Entering
+test mode may disconnect the devices below the hub.
+.SH OPTIONS
+.TP
+.BR \-l ", " \-\-list
+List the USB hubs and exit. Root is not required.
+.TP
+.BR \-j ", " \-\-json
+With \fB\-\-list\fR, print the hubs as a JSON array.
+.TP
+.BR \-d ", " \-\-device " \fIVID:PID\fR"
+Select the hub by vendor/product ID (hex, as in lsusb). Fails if several hubs match.
+.TP
+.BR \-s ", " \-\-address " \fIBUS:ADDR\fR"
+Select the hub by bus number and device address (decimal, as in lsusb \-s).
+.TP
+.BR \-t ", " \-\-path " \fIPATH\fR"
+Select the hub by topology path (as in sysfs and lsusb \-t), for example
+\fB1\-2.3\fR, or \fBusb1\fR for a root hub. It does not change across reboots.
+.TP
+.BR \-p ", " \-\-port " \fIN\fR"
+Port to put into test mode.
+.TP
+.BR \-m ", " \-\-mode " \fIN\fR"
+USB 2.0 test mode: 1=J, 2=K, 3=SE0 NAK, 4=Packet, 5=Force Enable.
+Ignored for USB 3.0 hubs.
+.TP
+.BR \-a ", " \-\-auto
+Set all ports of the hub, from the highest to 1. USB 2.0 hubs use Packet unless
+\fB\-m\fR is given. Cannot be combined with \fB\-p\fR.
+.TP
+.BR \-r ", " \-\-reset
+USB 3.0 hubs only: warm-reset the port(s) instead of entering test mode.
+.TP
+.BR \-n ", " \-\-dry\-run
+Print the control transfers without sending them. Root is not required.
+.TP
+.BR \-y ", " \-\-yes
+Do not ask for confirmation.
+.TP
+.BR \-V ", " \-\-version
+Print the software version and exit.
+.TP
+.BR \-h ", " \-\-help
+Display the help menu.
+.SH EXAMPLES
+.nf
+usb-test-mode \-l
+sudo usb-test-mode \-s 1:3 \-p 2 \-m 4 \-y
+sudo usb-test-mode \-t 1\-2.3 \-p 2 \-m 4 \-y
+sudo usb-test-mode \-d 05e3:0610 \-a \-y
+.fi
+.SH EXIT STATUS
+0 on success, non-zero on any error or when a port failed to enter test mode.
+.SH SEE ALSO
+.BR lsusb (8)

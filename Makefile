@@ -12,6 +12,7 @@ GIT_REVISION ?= $(shell git describe --always --dirty 2>/dev/null || echo unknow
 
 PREFIX       ?= /usr
 BINDIR       ?= $(PREFIX)/bin
+MANDIR       ?= $(PREFIX)/share/man
 
 SRCS         := $(TARGET).c
 OBJS         := $(SRCS:.c=.o)
@@ -39,6 +40,8 @@ $(TARGET): $(OBJS)
 install: $(TARGET)
 	install -d $(DESTDIR)$(BINDIR)
 	install -m 0755 $(TARGET) $(DESTDIR)$(BINDIR)/$(TARGET)
+	install -d $(DESTDIR)$(MANDIR)/man1
+	install -m 0644 $(TARGET).1 $(DESTDIR)$(MANDIR)/man1/$(TARGET).1
 
 clean:
 	rm -f $(OBJS) $(DEPS) $(TARGET)

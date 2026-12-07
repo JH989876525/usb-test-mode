@@ -29,7 +29,7 @@ do_compile() {
 }
 
 do_install() {
-    oe_runmake install DESTDIR="${D}" BINDIR="${bindir}"
+    oe_runmake install DESTDIR="${D}" BINDIR="${bindir}" MANDIR="${mandir}"
 }
 
 BBCLASSEXTEND = "native nativesdk"
