@@ -58,6 +58,7 @@ Anything not given on the command line is asked interactively, so the tool can a
 | `-t`, `--path PATH` | Select the hub by topology path (as in sysfs and `lsusb -t`), e.g. `1-2.3`, or `usb1` for a root hub. Unlike `BUS:ADDR` it does not change across reboots. |
 | `-a`, `--auto` | Set all ports of the hub, from the highest to 1. Cannot be combined with `-p`. |
 | `-y`, `--yes` | Skip the confirmation prompt. |
+| `-V`, `--version` | Print the software version and exit. |
 
 Examples:
 ```bash

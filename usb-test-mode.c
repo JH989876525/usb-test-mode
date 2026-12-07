@@ -66,6 +66,7 @@ static void print_usage(const char *bin_name) {
     printf("                       Ignored for USB 3.0 hubs (always Compliance Mode)\n");
     printf("  -a, --auto           Auto mode: set all ports of the hub, high to low\n");
     printf("  -y, --yes            Do not ask for confirmation\n");
+    printf("  -V, --version        Display the software version\n");
     printf("  -h, --help           Display this help menu\n\n");
     printf("Anything not given on the command line is asked interactively.\n\n");
     printf("Description:\n");
@@ -342,8 +343,6 @@ int main(int argc, char **argv) {
     unsigned long sel_a = 0, sel_b = 0;
     int opt_port = 0, opt_mode = 0;      // 0 = not given
 
-    printf("Software Version: %s\n", GIT_REVISION);
-
     static const struct option long_options[] = {
         {"auto",    no_argument,       0, 'a'},
         {"list",    no_argument,       0, 'l'},
@@ -353,11 +352,12 @@ int main(int argc, char **argv) {
         {"port",    required_argument, 0, 'p'},
         {"mode",    required_argument, 0, 'm'},
         {"yes",     no_argument,       0, 'y'},
+        {"version", no_argument,       0, 'V'},
         {"help",    no_argument,       0, 'h'},
         {0, 0, 0, 0}
     };
 
-    while ((opt = getopt_long(argc, argv, "ald:s:t:p:m:yh", long_options, NULL)) != -1) {
+    while ((opt = getopt_long(argc, argv, "ald:s:t:p:m:yVh", long_options, NULL)) != -1) {
         switch (opt) {
             case 'a': auto_mode = true; break;
             case 'l': list_only = true; break;
@@ -385,6 +385,7 @@ int main(int argc, char **argv) {
                 if (!parse_int_arg(optarg, "mode", TEST_J, TEST_FORCE_ENABLE, &opt_mode))
                     return EXIT_FAILURE;
                 break;
+            case 'V': printf("usb-test-mode %s\n", GIT_REVISION); return EXIT_SUCCESS;
             case 'h': print_usage(argv[0]); return EXIT_SUCCESS;
             default:  print_usage(argv[0]); return EXIT_FAILURE;
         }
