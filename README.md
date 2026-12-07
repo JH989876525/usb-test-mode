@@ -65,7 +65,7 @@ sudo ./usb-test-mode -s 1:3 -p 2 -m 4 -y   # Packet test on port 2 of Bus 1 Addr
 sudo ./usb-test-mode -d 05e3:0610 -a -y    # all ports of the hub 05e3:0610
 ```
 
-Before applying the test, the tool lists the devices connected below the selected hub.
+Before applying the test, the tool lists the devices below the selected hub (including those behind other hubs), or only those below the chosen port.
 Entering test mode may disconnect them (keyboard, network adapter, ...), and the hub only leaves test mode after a system reset.
 The confirmation prompt is shown only when running in a terminal; use `-y` to skip it.
 

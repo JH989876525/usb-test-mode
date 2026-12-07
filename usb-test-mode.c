@@ -188,23 +188,37 @@ static int find_hub(const DeviceInfo *hubs, int nhubs, bool by_vidpid,
     return found;
 }
 
-// Warn that the test may disconnect devices below the hub and ask to continue.
+// Return the port of "hub" that "dev" hangs below (directly or through other hubs),
+// or 0 if "dev" is not below "hub".
+static int port_below_hub(libusb_device *dev, const libusb_device *hub) {
+    for (libusb_device *p = libusb_get_parent(dev); p; dev = p, p = libusb_get_parent(dev)) {
+        if (p == hub)
+            return libusb_get_port_number(dev);
+    }
+    return 0;
+}
+
+// Warn that the test may disconnect devices below the hub (all of them, or only
+// those below "port" when it is not 0) and ask to continue.
 static bool confirm_disruption(libusb_device **list, ssize_t cnt,
-                               const DeviceInfo *hub, bool assume_yes) {
+                               const DeviceInfo *hub, int port, bool assume_yes) {
     int children = 0;
 
     for (ssize_t i = 0; i < cnt; i++) {
-        if (libusb_get_parent(list[i]) != hub->dev)
+        int via = port_below_hub(list[i], hub->dev);
+
+        if (via == 0 || (port && via != port))
             continue;
 
         struct libusb_device_descriptor d;
         if (libusb_get_device_descriptor(list[i], &d) != 0)
             continue;
         if (children == 0)
-            printf("\nWARNING: entering test mode may disconnect the devices below this hub\n"
-                   "(keyboard, mouse, network adapter, storage...):\n");
-        printf("  - Bus %03u Addr %03u  %04x:%04x\n", libusb_get_bus_number(list[i]),
-               libusb_get_device_address(list[i]), d.idVendor, d.idProduct);
+            printf("\nWARNING: entering test mode may disconnect the devices below %s\n"
+                   "(keyboard, mouse, network adapter, storage...):\n",
+                   port ? "this port" : "this hub");
+        printf("  - Bus %03u Addr %03u  %04x:%04x  (hub port %d)\n", libusb_get_bus_number(list[i]),
+               libusb_get_device_address(list[i]), d.idVendor, d.idProduct, via);
         children++;
     }
     if (children == 0)
@@ -451,7 +465,7 @@ int main(int argc, char **argv) {
             goto out;
     }
 
-    if (!confirm_disruption(dev_list, cnt, &hubs[selection], assume_yes))
+    if (!confirm_disruption(dev_list, cnt, &hubs[selection], target_port, assume_yes))
         goto out;
 
     int failures = 0;
