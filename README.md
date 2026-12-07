@@ -79,5 +79,13 @@ The confirmation prompt is shown only when running in a terminal; use `-y` to sk
 - Which test case should I use.  
     Generally suggest using `Packet`.
 
+- USB 3.0 Compliance Mode does not stay, or the port is reset right away.  
+    The kernel hub driver may warm-reset a port that reports Compliance Mode. For a root hub port of an xHCI controller, try the debugfs interface instead (root, debugfs mounted):
+    ```bash
+    ls /sys/kernel/debug/usb/xhci/*/ports/
+    echo compliance | sudo tee /sys/kernel/debug/usb/xhci/<controller>/ports/port<NN>/portsc
+    ```
+    `<NN>` is the xHCI port index, which is not always the port number shown by `lsusb`; check the `portsc` content of each port first.
+
 - What if the function not working under linux OS.  
     Using `usb test` at u-boot, for example `usb test 1 1 P`
