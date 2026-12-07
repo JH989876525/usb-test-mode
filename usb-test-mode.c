@@ -66,6 +66,7 @@ static void print_usage(const char *bin_name) {
     printf("  -m, --mode N         USB 2.0 test mode (1:J, 2:K, 3:SE0, 4:Packet, 5:Force)\n");
     printf("                       Ignored for USB 3.0 hubs (always Compliance Mode)\n");
     printf("  -a, --auto           Auto mode: set all ports of the hub, high to low\n");
+    printf("  -n, --dry-run        Show the control transfers without sending them (no root needed)\n");
     printf("  -y, --yes            Do not ask for confirmation\n");
     printf("  -V, --version        Display the software version\n");
     printf("  -h, --help           Display this help menu\n\n");
@@ -324,11 +325,18 @@ static int get_hub_port_count(libusb_device_handle *handle, bool usb3) {
     return buf[2];
 }
 
-static int set_usb_test_mode(libusb_device_handle *handle, int test_mode, int port, uint16_t wValue) {
+static int set_usb_test_mode(libusb_device_handle *handle, int test_mode, int port,
+                             uint16_t wValue, bool dry_run) {
     // Standard Hub/Port request constants
     uint8_t bmRequestType = 0x23;
     uint8_t bRequest = LIBUSB_REQUEST_SET_FEATURE;
     uint16_t wIndex = (uint16_t)((test_mode << 8) | port);
+
+    if (dry_run) {
+        printf("  [DRY-RUN] Port %d: SET_FEATURE bmRequestType=0x%02X bRequest=0x%02X "
+               "wValue=0x%04X wIndex=0x%04X\n", port, bmRequestType, bRequest, wValue, wIndex);
+        return 0;
+    }
 
     int ret = libusb_control_transfer(handle, bmRequestType, bRequest, wValue, wIndex,
                                       NULL, 0, CTL_TIMEOUT_MS);
@@ -352,7 +360,7 @@ int main(int argc, char **argv) {
     int opt;
 
     // Options
-    bool auto_mode = false, list_only = false, assume_yes = false, json = false;
+    bool auto_mode = false, list_only = false, assume_yes = false, json = false, dry_run = false;
     bool by_vidpid = false, by_addr = false;
     const char *by_path = NULL;
     unsigned long sel_a = 0, sel_b = 0;
@@ -367,17 +375,19 @@ int main(int argc, char **argv) {
         {"path",    required_argument, 0, 't'},
         {"port",    required_argument, 0, 'p'},
         {"mode",    required_argument, 0, 'm'},
+        {"dry-run", no_argument,       0, 'n'},
         {"yes",     no_argument,       0, 'y'},
         {"version", no_argument,       0, 'V'},
         {"help",    no_argument,       0, 'h'},
         {0, 0, 0, 0}
     };
 
-    while ((opt = getopt_long(argc, argv, "aljd:s:t:p:m:yVh", long_options, NULL)) != -1) {
+    while ((opt = getopt_long(argc, argv, "aljd:s:t:p:m:nyVh", long_options, NULL)) != -1) {
         switch (opt) {
             case 'a': auto_mode = true; break;
             case 'l': list_only = true; break;
             case 'j': json = true; break;
+            case 'n': dry_run = true; break;
             case 'y': assume_yes = true; break;
             case 'd':
                 if (!parse_pair(optarg, 16, 0xFFFF, &sel_a, &sel_b)) {
@@ -422,7 +432,7 @@ int main(int argc, char **argv) {
     }
 
     // Listing only reads descriptors, so it works without root.
-    if (!list_only && geteuid() != 0) {
+    if (!list_only && !dry_run && geteuid() != 0) {
         fprintf(stderr, "Error: Root privileges required. Please use sudo.\n");
         return EXIT_FAILURE;
     }
@@ -503,19 +513,30 @@ int main(int argc, char **argv) {
            hubs[selection].addr, hubs[selection].desc.idVendor,
            hubs[selection].desc.idProduct, hubs[selection].path);
 
-    err = libusb_open(hubs[selection].dev, &handle);
-    if (err != 0) {
-        fprintf(stderr, "Failed to open device: %s\n", libusb_strerror(err));
-        goto out;
-    }
-
     bool usb3 = is_usb3(&hubs[selection].desc);
+    int nports;
 
-    int nports = get_hub_port_count(handle, usb3);
-    if (nports < 0) {
-        fprintf(stderr, "Failed to read hub descriptor: %s\n",
-                nports == -1 ? "invalid descriptor" : libusb_strerror(nports));
-        goto out;
+    if (dry_run) {
+        // Nothing is sent, so the hub is not opened: use the port count from sysfs.
+        nports = hubs[selection].ports;
+        if (nports < 0) {
+            fprintf(stderr, "Error: cannot read the port count of this hub from sysfs.\n");
+            goto out;
+        }
+        printf("DRY-RUN: no control transfer will be sent.\n");
+    } else {
+        err = libusb_open(hubs[selection].dev, &handle);
+        if (err != 0) {
+            fprintf(stderr, "Failed to open device: %s\n", libusb_strerror(err));
+            goto out;
+        }
+
+        nports = get_hub_port_count(handle, usb3);
+        if (nports < 0) {
+            fprintf(stderr, "Failed to read hub descriptor: %s\n",
+                    nports == -1 ? "invalid descriptor" : libusb_strerror(nports));
+            goto out;
+        }
     }
     printf("Hub reports %d port(s).\n", nports);
 
@@ -553,7 +574,8 @@ int main(int argc, char **argv) {
             goto out;
     }
 
-    if (!confirm_disruption(dev_list, cnt, &hubs[selection], target_port, assume_yes))
+    if (!confirm_disruption(dev_list, cnt, &hubs[selection], target_port,
+                           assume_yes || dry_run))
         goto out;
 
     int failures = 0;
@@ -561,11 +583,11 @@ int main(int argc, char **argv) {
     if (auto_mode) {
         printf("Auto-mode: Setting ports %d down to 1...\n", nports);
         for (int p = nports; p >= 1; p--) {
-            if (set_usb_test_mode(handle, test_mode, p, wValue) < 0)
+            if (set_usb_test_mode(handle, test_mode, p, wValue, dry_run) < 0)
                 failures++;
         }
     } else {
-        if (set_usb_test_mode(handle, test_mode, target_port, wValue) < 0)
+        if (set_usb_test_mode(handle, test_mode, target_port, wValue, dry_run) < 0)
             failures++;
     }
 
@@ -574,7 +596,10 @@ int main(int argc, char **argv) {
         goto out;
     }
 
-    printf("\nDone. Please reset the system to exit test mode.\n");
+    if (dry_run)
+        printf("\nDry run done. Nothing was sent to the hub.\n");
+    else
+        printf("\nDone. Please reset the system to exit test mode.\n");
     rc = EXIT_SUCCESS;
 
 out:
