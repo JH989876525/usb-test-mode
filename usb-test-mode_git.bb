@@ -8,8 +8,8 @@ LIC_FILES_CHKSUM = "file://LICENSE;md5=9f4ba22f60edf2ae8a8e63e7a1cb70ed"
 
 DEPENDS = "libusb1"
 
-PV = "1.0+git${SRCPV}"
-SRC_URI = "git://git@github.com/JH989876525/usb-test-mode.git;branch=main;protocol=ssh"
+PV = "1.0+git"
+SRC_URI = "git://github.com/JH989876525/usb-test-mode.git;branch=main;protocol=https"
 # Track the latest commit of the branch by default.
 SRCREV = "${AUTOREV}"
 # To pin a specific version instead, comment out the line above and
