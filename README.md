@@ -55,6 +55,7 @@ Anything not given on the command line is asked interactively, so the tool can a
 | `-s`, `--address BUS:ADDR` | Select the hub by bus number and device address (decimal, same as `lsusb -s`). |
 | `-p`, `--port N` | Port to put into test mode. |
 | `-m`, `--mode N` | USB 2.0 test mode: `1`=J, `2`=K, `3`=SE0 NAK, `4`=Packet, `5`=Force Enable. Ignored for USB 3.0 hubs. |
+| `-t`, `--path PATH` | Select the hub by topology path (as in sysfs and `lsusb -t`), e.g. `1-2.3`, or `usb1` for a root hub. Unlike `BUS:ADDR` it does not change across reboots. |
 | `-a`, `--auto` | Set all ports of the hub, from the highest to 1. Cannot be combined with `-p`. |
 | `-y`, `--yes` | Skip the confirmation prompt. |
 
@@ -62,6 +63,7 @@ Examples:
 ```bash
 ./usb-test-mode -l                         # list hubs
 sudo ./usb-test-mode -s 1:3 -p 2 -m 4 -y   # Packet test on port 2 of Bus 1 Addr 3
+sudo ./usb-test-mode -t 1-2.3 -p 2 -m 4 -y # same, selected by topology path
 sudo ./usb-test-mode -d 05e3:0610 -a -y    # all ports of the hub 05e3:0610
 ```
 

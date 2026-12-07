@@ -46,6 +46,7 @@ typedef struct {
     libusb_device *dev;
     uint8_t bus;
     uint8_t addr;
+    char path[32];                  // sysfs-style name, e.g. "usb1" or "1-2.3"
     struct libusb_device_descriptor desc;
 } DeviceInfo;
 
@@ -56,6 +57,8 @@ static void print_usage(const char *bin_name) {
     printf("  -d, --device VID:PID Select the hub by vendor/product ID (hex, as in lsusb)\n");
     printf("  -s, --address BUS:ADDR\n");
     printf("                       Select the hub by bus number and device address (decimal)\n");
+    printf("  -t, --path PATH      Select the hub by topology path (as in sysfs / lsusb -t),\n");
+    printf("                       e.g. 1-2.3, or usb1 for a root hub; stable across reboots\n");
     printf("  -p, --port N         Port to put into test mode\n");
     printf("  -m, --mode N         USB 2.0 test mode (1:J, 2:K, 3:SE0, 4:Packet, 5:Force)\n");
     printf("                       Ignored for USB 3.0 hubs (always Compliance Mode)\n");
@@ -72,6 +75,7 @@ static void print_usage(const char *bin_name) {
     printf("Examples:\n");
     printf("  sudo %s -l\n", bin_name);
     printf("  sudo %s -s 1:3 -p 2 -m 4 -y\n", bin_name);
+    printf("  sudo %s -t 1-2.3 -p 2 -m 4 -y\n", bin_name);
     printf("  sudo %s -d 05e3:0610 -a -y\n", bin_name);
 }
 
@@ -79,6 +83,22 @@ static void print_usage(const char *bin_name) {
 
 static bool is_usb3(const struct libusb_device_descriptor *desc) {
     return desc->bcdUSB >= USB3_BCD;
+}
+
+// Build the sysfs-style name of a device: "usbN" for a root hub, "N-p1.p2..." otherwise.
+static void build_path(libusb_device *dev, char *out, size_t size) {
+    uint8_t ports[8];
+    int n = libusb_get_port_numbers(dev, ports, sizeof(ports));
+    unsigned bus = libusb_get_bus_number(dev);
+
+    if (n <= 0) {
+        snprintf(out, size, n == 0 ? "usb%u" : "?", bus);
+        return;
+    }
+
+    int len = snprintf(out, size, "%u-%u", bus, ports[0]);
+    for (int i = 1; i < n && len > 0 && (size_t)len < size; i++)
+        len += snprintf(out + len, size - len, ".%u", ports[i]);
 }
 
 // Comparison function for qsort: Sort by Bus (Asc), then Address (Asc)
@@ -146,14 +166,24 @@ static bool read_int(const char *what, int min, int max, int *out) {
 }
 
 static void print_hub_table(const DeviceInfo *hubs, int nhubs) {
-    printf("\n%-4s %-10s %-10s %-15s %-10s\n", "ID", "Bus", "Address", "VID:PID", "Protocol");
-    printf("---------------------------------------------------\n");
+    printf("\n%-4s %-10s %-10s %-15s %-10s %s\n", "ID", "Bus", "Address", "VID:PID", "Protocol", "Path");
+    printf("-------------------------------------------------------------------\n");
     for (int i = 0; i < nhubs; i++) {
-        printf("[%2d] Bus %03u    Addr %03u    %04x:%04x       USB %d.0\n",
+        printf("[%2d] Bus %03u    Addr %03u    %04x:%04x       USB %d.0    %s\n",
                i, hubs[i].bus, hubs[i].addr,
                hubs[i].desc.idVendor, hubs[i].desc.idProduct,
-               is_usb3(&hubs[i].desc) ? 3 : 2);
+               is_usb3(&hubs[i].desc) ? 3 : 2, hubs[i].path);
     }
+}
+
+// Find a hub by topology path. Returns the index, or -1 (message printed).
+static int find_hub_by_path(const DeviceInfo *hubs, int nhubs, const char *path) {
+    for (int i = 0; i < nhubs; i++) {
+        if (strcmp(hubs[i].path, path) == 0)
+            return i;
+    }
+    fprintf(stderr, "Error: no USB hub at path '%s'. Use --list to see available hubs.\n", path);
+    return -1;
 }
 
 // Find a hub by VID:PID or bus:address. Returns the index, or -1 (message printed).
@@ -285,6 +315,7 @@ int main(int argc, char **argv) {
     // Options
     bool auto_mode = false, list_only = false, assume_yes = false;
     bool by_vidpid = false, by_addr = false;
+    const char *by_path = NULL;
     unsigned long sel_a = 0, sel_b = 0;
     int opt_port = 0, opt_mode = 0;      // 0 = not given
 
@@ -295,6 +326,7 @@ int main(int argc, char **argv) {
         {"list",    no_argument,       0, 'l'},
         {"device",  required_argument, 0, 'd'},
         {"address", required_argument, 0, 's'},
+        {"path",    required_argument, 0, 't'},
         {"port",    required_argument, 0, 'p'},
         {"mode",    required_argument, 0, 'm'},
         {"yes",     no_argument,       0, 'y'},
@@ -302,7 +334,7 @@ int main(int argc, char **argv) {
         {0, 0, 0, 0}
     };
 
-    while ((opt = getopt_long(argc, argv, "ald:s:p:m:yh", long_options, NULL)) != -1) {
+    while ((opt = getopt_long(argc, argv, "ald:s:t:p:m:yh", long_options, NULL)) != -1) {
         switch (opt) {
             case 'a': auto_mode = true; break;
             case 'l': list_only = true; break;
@@ -321,6 +353,7 @@ int main(int argc, char **argv) {
                 }
                 by_addr = true;
                 break;
+            case 't': by_path = optarg; break;
             case 'p':
                 if (!parse_int_arg(optarg, "port", 1, 255, &opt_port))
                     return EXIT_FAILURE;
@@ -334,8 +367,8 @@ int main(int argc, char **argv) {
         }
     }
 
-    if (by_vidpid && by_addr) {
-        fprintf(stderr, "Error: --device and --address cannot be used together.\n");
+    if ((by_vidpid + by_addr + (by_path != NULL)) > 1) {
+        fprintf(stderr, "Error: --device, --address and --path cannot be used together.\n");
         return EXIT_FAILURE;
     }
     if (auto_mode && opt_port) {
@@ -381,6 +414,7 @@ int main(int argc, char **argv) {
         hubs[nhubs].bus = libusb_get_bus_number(dev_list[i]);
         hubs[nhubs].addr = libusb_get_device_address(dev_list[i]);
         hubs[nhubs].desc = desc;
+        build_path(dev_list[i], hubs[nhubs].path, sizeof(hubs[nhubs].path));
         nhubs++;
     }
 
@@ -401,8 +435,9 @@ int main(int argc, char **argv) {
 
     // Select the hub: from the command line, or interactively
     int selection;
-    if (by_vidpid || by_addr) {
-        selection = find_hub(hubs, nhubs, by_vidpid, sel_a, sel_b);
+    if (by_vidpid || by_addr || by_path) {
+        selection = by_path ? find_hub_by_path(hubs, nhubs, by_path)
+                            : find_hub(hubs, nhubs, by_vidpid, sel_a, sel_b);
         if (selection < 0)
             goto out;
     } else {
@@ -411,9 +446,9 @@ int main(int argc, char **argv) {
         if (!read_int("Hub ID", 0, nhubs - 1, &selection))
             goto out;
     }
-    printf("Selected hub: Bus %03u Addr %03u %04x:%04x\n", hubs[selection].bus,
+    printf("Selected hub: Bus %03u Addr %03u %04x:%04x (%s)\n", hubs[selection].bus,
            hubs[selection].addr, hubs[selection].desc.idVendor,
-           hubs[selection].desc.idProduct);
+           hubs[selection].desc.idProduct, hubs[selection].path);
 
     err = libusb_open(hubs[selection].dev, &handle);
     if (err != 0) {
