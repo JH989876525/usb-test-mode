@@ -50,6 +50,7 @@ typedef struct {
     char path[32];                  // sysfs-style name, e.g. "usb1" or "1-2.3"
     int ports;                      // downstream port count from sysfs, -1 if unknown
     bool is_root;                   // root hub of a host controller
+    int depth;                      // hubs between it and the host controller, 0 for a root hub
     struct libusb_device_descriptor desc;
 } DeviceInfo;
 
@@ -66,7 +67,9 @@ static void print_usage(const char *bin_name) {
     printf("  -p, --port N         Port to put into test mode\n");
     printf("  -m, --mode N         USB 2.0 test mode (1:J, 2:K, 3:SE0, 4:Packet, 5:Force)\n");
     printf("                       Ignored for USB 3.0 hubs (always Compliance Mode)\n");
-    printf("  -a, --auto           Auto mode: set all ports of the hub, high to low\n");
+    printf("  -a, --auto           Auto mode: without -d/-s/-t, put every hub of the system into\n");
+    printf("                       test mode, deepest hubs first and root hubs last; with -d/-s/-t,\n");
+    printf("                       set all ports of that hub only. Ports go from high to low\n");
     printf("  -r, --reset          USB 3.0 hubs only: warm-reset the port(s) instead, which should\n");
     printf("                       leave Compliance Mode without resetting the system\n");
     printf("  -n, --dry-run        Show the control transfers without sending them (no root needed)\n");
@@ -79,12 +82,15 @@ static void print_usage(const char *bin_name) {
     printf("  2. In Auto Mode, USB 3.0 hubs enter Compliance Mode,\n");
     printf("     and USB 2.0 hubs enter Packet Test Mode (unless -m is given).\n");
     printf("  3. Ports are initialized from High (N) to Low (1),\n");
-    printf("     where N is the port count reported by the hub.\n\n");
+    printf("     where N is the port count reported by the hub.\n");
+    printf("  4. Auto Mode on the whole system starts at the end of the tree: a hub is set\n");
+    printf("     only after every hub below it, so the root hubs come last.\n\n");
     printf("Examples:\n");
     printf("  sudo %s -l\n", bin_name);
     printf("  sudo %s -s 1:3 -p 2 -m 4 -y\n", bin_name);
     printf("  sudo %s -t 1-2.3 -p 2 -m 4 -y\n", bin_name);
     printf("  sudo %s -d 05e3:0610 -a -y\n", bin_name);
+    printf("  sudo %s -a -y\n", bin_name);
 }
 
 /* --- Utility Functions --- */
@@ -132,6 +138,17 @@ static int compare_devices(const void *a, const void *b) {
     if (devA->bus != devB->bus)
         return devA->bus - devB->bus;
     return devA->addr - devB->addr;
+}
+
+// Comparison function for qsort: deepest hubs first, so a hub always comes before the
+// hub it hangs from and the root hubs are last. Ties: Bus (Asc), then Address (Asc).
+static int compare_leaf_first(const void *a, const void *b) {
+    const DeviceInfo *devA = a;
+    const DeviceInfo *devB = b;
+
+    if (devA->depth != devB->depth)
+        return devB->depth - devA->depth;
+    return compare_devices(a, b);
 }
 
 // Parse a whole string as an unsigned number (no sign, no trailing garbage).
@@ -272,16 +289,24 @@ static int port_below_hub(libusb_device *dev, const libusb_device *hub) {
 }
 
 // Warn that the test may disconnect devices below the hub (all of them, or only
-// those below "port" when it is not 0) and ask to continue.
+// those below "port" when it is not 0) and ask to continue. A NULL hub means the whole
+// system: every device that hangs from a hub.
 static bool confirm_disruption(libusb_device **list, ssize_t cnt,
                                const DeviceInfo *hub, int port, bool assume_yes) {
     int children = 0;
 
     for (ssize_t i = 0; i < cnt; i++) {
-        int via = port_below_hub(list[i], hub->dev);
+        int via;
 
-        if (via == 0 || (port && via != port))
-            continue;
+        if (hub) {
+            via = port_below_hub(list[i], hub->dev);
+            if (via == 0 || (port && via != port))
+                continue;
+        } else {
+            if (!libusb_get_parent(list[i]))
+                continue;
+            via = libusb_get_port_number(list[i]);
+        }
 
         struct libusb_device_descriptor d;
         if (libusb_get_device_descriptor(list[i], &d) != 0)
@@ -289,7 +314,7 @@ static bool confirm_disruption(libusb_device **list, ssize_t cnt,
         if (children == 0)
             printf("\nWARNING: entering test mode may disconnect the devices below %s\n"
                    "(keyboard, mouse, network adapter, storage...):\n",
-                   port ? "this port" : "this hub");
+                   port ? "this port" : hub ? "this hub" : "any hub");
         printf("  - Bus %03u Addr %03u  %04x:%04x  (hub port %d)\n", libusb_get_bus_number(list[i]),
                libusb_get_device_address(list[i]), d.idVendor, d.idProduct, via);
         children++;
@@ -352,6 +377,84 @@ static int set_port_feature(libusb_device_handle *handle, int port, uint16_t wVa
         fprintf(stderr, "  [FAIL] Port %d, Error: %s\n", port, libusb_strerror(ret));
     }
     return ret;
+}
+
+// Text printed after "Port N" when a request succeeded.
+static void describe_request(char *what, size_t size, bool reset, int test_mode) {
+    if (reset)
+        snprintf(what, size, "warm reset requested");
+    else
+        snprintf(what, size, "entered test mode 0x%02X", test_mode);
+}
+
+// Auto mode on the whole system: every hub, deepest first, root hubs last.
+// Each hub uses its own request (USB 3.0: Compliance Mode, USB 2.0: opt_mode or Packet).
+// A hub that fails is reported and skipped; returns the number of failures.
+static int run_system(DeviceInfo *hubs, int nhubs, bool reset, int opt_mode, bool dry_run) {
+    int failures = 0;
+
+    qsort(hubs, nhubs, sizeof(DeviceInfo), compare_leaf_first);
+    printf("Auto-mode: %s %d hub(s), deepest first, root hubs last.\n",
+           reset ? "resetting" : "setting", nhubs);
+
+    for (int i = 0; i < nhubs; i++) {
+        const DeviceInfo *hub = &hubs[i];
+        bool usb3 = is_usb3(&hub->desc);
+        libusb_device_handle *handle = NULL;
+        char what[48];
+        uint16_t wValue;
+        int test_mode = 0, nports, err;
+
+        printf("\nHub %s (Bus %03u Addr %03u %04x:%04x, USB %d.0)\n", hub->path, hub->bus,
+               hub->addr, hub->desc.idVendor, hub->desc.idProduct, usb3 ? 3 : 2);
+
+        if (reset && !usb3) {
+            printf("  Skipped: --reset is only supported on USB 3.0 hubs.\n");
+            continue;
+        }
+        if (reset) {
+            wValue = FEAT_BH_PORT_RESET;
+        } else if (usb3) {
+            wValue = FEAT_PORT_LINK_STATE;
+            test_mode = LINK_COMPLIANCE_MODE;
+        } else {
+            wValue = FEAT_PORT_TEST;
+            test_mode = opt_mode ? opt_mode : TEST_PACKET;
+        }
+
+        if (dry_run) {
+            nports = hub->ports;
+            if (nports < 0) {
+                fprintf(stderr, "  [FAIL] cannot read the port count of %s from sysfs.\n", hub->path);
+                failures++;
+                continue;
+            }
+        } else {
+            err = libusb_open(hub->dev, &handle);
+            if (err != 0) {
+                fprintf(stderr, "  [FAIL] cannot open %s: %s\n", hub->path, libusb_strerror(err));
+                failures++;
+                continue;
+            }
+            nports = get_hub_port_count(handle, usb3);
+            if (nports < 0) {
+                fprintf(stderr, "  [FAIL] cannot read the hub descriptor of %s: %s\n", hub->path,
+                        nports == -1 ? "invalid descriptor" : libusb_strerror(nports));
+                libusb_close(handle);
+                failures++;
+                continue;
+            }
+        }
+
+        describe_request(what, sizeof(what), reset, test_mode);
+        for (int p = nports; p >= 1; p--) {
+            if (set_port_feature(handle, p, wValue, test_mode, what, dry_run) < 0)
+                failures++;
+        }
+        if (handle)
+            libusb_close(handle);
+    }
+    return failures;
 }
 
 /* --- Core Logic --- */
@@ -483,6 +586,9 @@ int main(int argc, char **argv) {
         build_path(dev_list[i], hubs[nhubs].path, sizeof(hubs[nhubs].path));
         hubs[nhubs].ports = sysfs_port_count(hubs[nhubs].path);
         hubs[nhubs].is_root = libusb_get_parent(dev_list[i]) == NULL;
+        uint8_t nums[8];
+        int depth = libusb_get_port_numbers(dev_list[i], nums, sizeof(nums));
+        hubs[nhubs].depth = depth > 0 ? depth : 0;
         nhubs++;
     }
 
@@ -503,6 +609,29 @@ int main(int argc, char **argv) {
             print_hub_json(hubs, nhubs);
         else
             print_hub_table(hubs, nhubs);
+        rc = EXIT_SUCCESS;
+        goto out;
+    }
+
+    // Auto mode without a hub selector: the whole system, from the end of the tree
+    if (auto_mode && !by_vidpid && !by_addr && !by_path) {
+        if (dry_run)
+            printf("DRY-RUN: no control transfer will be sent.\n");
+        if (!confirm_disruption(dev_list, cnt, NULL, 0, assume_yes || dry_run))
+            goto out;
+
+        int failures = run_system(hubs, nhubs, reset, opt_mode, dry_run);
+
+        if (failures > 0) {
+            fprintf(stderr, "\n%d failure(s).\n", failures);
+            goto out;
+        }
+        if (dry_run)
+            printf("\nDry run done. Nothing was sent to any hub.\n");
+        else if (reset)
+            printf("\nDone. The ports were warm-reset; check that the hubs left Compliance Mode.\n");
+        else
+            printf("\nDone. Please reset the system to exit test mode.\n");
         rc = EXIT_SUCCESS;
         goto out;
     }
@@ -599,10 +728,7 @@ int main(int argc, char **argv) {
     int failures = 0;
     char what[48];
 
-    if (reset)
-        snprintf(what, sizeof(what), "warm reset requested");
-    else
-        snprintf(what, sizeof(what), "entered test mode 0x%02X", test_mode);
+    describe_request(what, sizeof(what), reset, test_mode);
 
     if (auto_mode) {
         printf("Auto-mode: %s ports %d down to 1...\n", reset ? "Resetting" : "Setting", nports);

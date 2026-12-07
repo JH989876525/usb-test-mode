@@ -40,11 +40,16 @@ USB 2.0 test mode: 1=J, 2=K, 3=SE0 NAK, 4=Packet, 5=Force Enable.
 Ignored for USB 3.0 hubs.
 .TP
 .BR \-a ", " \-\-auto
-Set all ports of the hub, from the highest to 1. USB 2.0 hubs use Packet unless
-\fB\-m\fR is given. Cannot be combined with \fB\-p\fR.
+Without \fB\-d\fR, \fB\-s\fR or \fB\-t\fR, put every hub of the system into test mode,
+starting at the end of the tree: a hub is set only after all the hubs below it,
+so the root hubs come last. Each hub uses its own mode (USB 3.0: Compliance Mode,
+USB 2.0: Packet unless \fB\-m\fR is given). With one of those options, set all
+ports of that hub only. Ports are set from the highest to 1. Cannot be combined
+with \fB\-p\fR.
 .TP
 .BR \-r ", " \-\-reset
-USB 3.0 hubs only: warm-reset the port(s) instead of entering test mode.
+USB 3.0 hubs only: warm-reset the port(s) instead of entering test mode. USB 2.0
+hubs are skipped when \fB\-a\fR covers the whole system.
 .TP
 .BR \-n ", " \-\-dry\-run
 Print the control transfers without sending them. Root is not required.
@@ -63,6 +68,7 @@ usb-test-mode \-l
 sudo usb-test-mode \-s 1:3 \-p 2 \-m 4 \-y
 sudo usb-test-mode \-t 1\-2.3 \-p 2 \-m 4 \-y
 sudo usb-test-mode \-d 05e3:0610 \-a \-y
+sudo usb-test-mode \-a \-y
 .fi
 .SH EXIT STATUS
 0 on success, non-zero on any error or when a port failed to enter test mode.

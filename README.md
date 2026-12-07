@@ -40,10 +40,13 @@ Reset the power of system between each test.
 5. Select which port to enter the test mode. The number of port can follow the datasheet of the USB device.
 6. Done, now user can check the wavefrom for the compliance test. 
 
-- `Auto mode` : Auto select test mode and enable all available port of device into compliance mode.
+- `Auto mode` : Auto select test mode and put every hub of the system into compliance mode.
+  The tree is walked from the end: a hub is set only after all hubs below it, so the root hubs are the last ones.
+  Each hub uses its own mode (USB 3.0: Compliance Mode, USB 2.0: Packet unless `-m` is given), ports from the highest to 1.
     ```bash
     sudo ./usb-test-mode -a
     ```
+  With `-d`, `-s` or `-t` only that hub is set.
 
 ## Options
 Anything not given on the command line is asked interactively, so the tool can also be used in scripts.
@@ -57,8 +60,8 @@ Anything not given on the command line is asked interactively, so the tool can a
 | `-p`, `--port N` | Port to put into test mode. |
 | `-m`, `--mode N` | USB 2.0 test mode: `1`=J, `2`=K, `3`=SE0 NAK, `4`=Packet, `5`=Force Enable. Ignored for USB 3.0 hubs. |
 | `-t`, `--path PATH` | Select the hub by topology path (as in sysfs and `lsusb -t`), e.g. `1-2.3`, or `usb1` for a root hub. Unlike `BUS:ADDR` it does not change across reboots. |
-| `-a`, `--auto` | Set all ports of the hub, from the highest to 1. Cannot be combined with `-p`. |
-| `-r`, `--reset` | USB 3.0 hubs only: warm-reset the port (or all ports with `-a`) instead of entering test mode. This should leave Compliance Mode without resetting the system; USB 2.0 test mode can only be left by a power cycle. |
+| `-a`, `--auto` | Without `-d`/`-s`/`-t`: put every hub of the system into test mode, deepest hubs first and root hubs last. With one of them: set all ports of that hub only, from the highest to 1. Cannot be combined with `-p`. |
+| `-r`, `--reset` | USB 3.0 hubs only: warm-reset the port (or all ports with `-a`; USB 2.0 hubs are skipped when `-a` covers the whole system) instead of entering test mode. This should leave Compliance Mode without resetting the system; USB 2.0 test mode can only be left by a power cycle. |
 | `-n`, `--dry-run` | Print the control transfers (`bmRequestType`, `wValue`, `wIndex`) without sending them. Root is not required. |
 | `-y`, `--yes` | Skip the confirmation prompt. |
 | `-V`, `--version` | Print the software version and exit. |
@@ -69,6 +72,7 @@ Examples:
 sudo ./usb-test-mode -s 1:3 -p 2 -m 4 -y   # Packet test on port 2 of Bus 1 Addr 3
 sudo ./usb-test-mode -t 1-2.3 -p 2 -m 4 -y # same, selected by topology path
 sudo ./usb-test-mode -d 05e3:0610 -a -y    # all ports of the hub 05e3:0610
+sudo ./usb-test-mode -a -y                 # every hub of the system, root hubs last
 ```
 
 Before applying the test, the tool lists the devices below the selected hub (including those behind other hubs), or only those below the chosen port.
