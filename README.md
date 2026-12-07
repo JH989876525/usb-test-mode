@@ -51,6 +51,7 @@ Anything not given on the command line is asked interactively, so the tool can a
 | Option | Description |
 | --- | --- |
 | `-l`, `--list` | List USB hubs and exit (root is not required). |
+| `-j`, `--json` | With `--list`, print the hubs as a JSON array (bus, address, vid, pid, usb, ports, root, path). |
 | `-d`, `--device VID:PID` | Select the hub by vendor/product ID (hex, same as `lsusb`). Fails if more than one hub matches. |
 | `-s`, `--address BUS:ADDR` | Select the hub by bus number and device address (decimal, same as `lsusb -s`). |
 | `-p`, `--port N` | Port to put into test mode. |

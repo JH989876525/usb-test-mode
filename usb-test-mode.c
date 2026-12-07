@@ -56,6 +56,7 @@ static void print_usage(const char *bin_name) {
     printf("Usage: sudo %s [OPTIONS]\n\n", bin_name);
     printf("Options:\n");
     printf("  -l, --list           List USB hubs and exit (root not required)\n");
+    printf("  -j, --json           With --list, print the hubs as JSON\n");
     printf("  -d, --device VID:PID Select the hub by vendor/product ID (hex, as in lsusb)\n");
     printf("  -s, --address BUS:ADDR\n");
     printf("                       Select the hub by bus number and device address (decimal)\n");
@@ -200,6 +201,20 @@ static void print_hub_table(const DeviceInfo *hubs, int nhubs) {
     }
 }
 
+// Print the hubs as a JSON array (all values are numbers or plain ASCII strings).
+static void print_hub_json(const DeviceInfo *hubs, int nhubs) {
+    printf("[");
+    for (int i = 0; i < nhubs; i++) {
+        printf("%s\n  {\"bus\": %u, \"address\": %u, \"vid\": \"%04x\", \"pid\": \"%04x\", "
+               "\"usb\": %d, \"ports\": %d, \"root\": %s, \"path\": \"%s\"}",
+               i ? "," : "", hubs[i].bus, hubs[i].addr,
+               hubs[i].desc.idVendor, hubs[i].desc.idProduct,
+               is_usb3(&hubs[i].desc) ? 3 : 2, hubs[i].ports,
+               hubs[i].is_root ? "true" : "false", hubs[i].path);
+    }
+    printf("%s]\n", nhubs ? "\n" : "");
+}
+
 // Find a hub by topology path. Returns the index, or -1 (message printed).
 static int find_hub_by_path(const DeviceInfo *hubs, int nhubs, const char *path) {
     for (int i = 0; i < nhubs; i++) {
@@ -337,7 +352,7 @@ int main(int argc, char **argv) {
     int opt;
 
     // Options
-    bool auto_mode = false, list_only = false, assume_yes = false;
+    bool auto_mode = false, list_only = false, assume_yes = false, json = false;
     bool by_vidpid = false, by_addr = false;
     const char *by_path = NULL;
     unsigned long sel_a = 0, sel_b = 0;
@@ -346,6 +361,7 @@ int main(int argc, char **argv) {
     static const struct option long_options[] = {
         {"auto",    no_argument,       0, 'a'},
         {"list",    no_argument,       0, 'l'},
+        {"json",    no_argument,       0, 'j'},
         {"device",  required_argument, 0, 'd'},
         {"address", required_argument, 0, 's'},
         {"path",    required_argument, 0, 't'},
@@ -357,10 +373,11 @@ int main(int argc, char **argv) {
         {0, 0, 0, 0}
     };
 
-    while ((opt = getopt_long(argc, argv, "ald:s:t:p:m:yVh", long_options, NULL)) != -1) {
+    while ((opt = getopt_long(argc, argv, "aljd:s:t:p:m:yVh", long_options, NULL)) != -1) {
         switch (opt) {
             case 'a': auto_mode = true; break;
             case 'l': list_only = true; break;
+            case 'j': json = true; break;
             case 'y': assume_yes = true; break;
             case 'd':
                 if (!parse_pair(optarg, 16, 0xFFFF, &sel_a, &sel_b)) {
@@ -393,6 +410,10 @@ int main(int argc, char **argv) {
 
     if ((by_vidpid + by_addr + (by_path != NULL)) > 1) {
         fprintf(stderr, "Error: --device, --address and --path cannot be used together.\n");
+        return EXIT_FAILURE;
+    }
+    if (json && !list_only) {
+        fprintf(stderr, "Error: --json can only be used together with --list.\n");
         return EXIT_FAILURE;
     }
     if (auto_mode && opt_port) {
@@ -445,7 +466,10 @@ int main(int argc, char **argv) {
     }
 
     if (nhubs == 0) {
-        printf("No USB hubs found.\n");
+        if (json)
+            printf("[]\n");
+        else
+            printf("No USB hubs found.\n");
         rc = list_only ? EXIT_SUCCESS : EXIT_FAILURE;
         goto out;
     }
@@ -454,7 +478,10 @@ int main(int argc, char **argv) {
     qsort(hubs, nhubs, sizeof(DeviceInfo), compare_devices);
 
     if (list_only) {
-        print_hub_table(hubs, nhubs);
+        if (json)
+            print_hub_json(hubs, nhubs);
+        else
+            print_hub_table(hubs, nhubs);
         rc = EXIT_SUCCESS;
         goto out;
     }
