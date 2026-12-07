@@ -1,4 +1,4 @@
-# Copyright (c) 2026 innodisk Corp.
+# Copyright (c) 2026 JH989876525
 #
 # This software is released under the MIT License.
 # https://opensource.org/licenses/MIT

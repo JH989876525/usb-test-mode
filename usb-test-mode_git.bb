@@ -4,7 +4,7 @@ HOMEPAGE = "https://github.com/JH989876525/usb-test-mode"
 BUGTRACKER = "https://github.com/JH989876525/usb-test-mode/issues"
 SECTION = "utils"
 LICENSE = "MIT"
-LIC_FILES_CHKSUM = "file://LICENSE;md5=9f4ba22f60edf2ae8a8e63e7a1cb70ed"
+LIC_FILES_CHKSUM = "file://LICENSE;md5=7109a38eb23be39787fc8b6b39185372"
 
 DEPENDS = "libusb1"
 
