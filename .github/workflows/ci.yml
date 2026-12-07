@@ -1,0 +1,20 @@
+name: CI
+
+on:
+  push:
+    branches: [main, dev]
+  pull_request:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Install dependencies
+        run: sudo apt-get update && sudo apt-get install -y libusb-1.0-0-dev pkg-config cppcheck
+      - name: Build (warnings are errors)
+        run: CFLAGS="-O2 -Werror" make
+      - name: Static analysis
+        run: cppcheck --error-exitcode=1 --enable=warning,performance,portability --inline-suppr -I. usb-test-mode.c
