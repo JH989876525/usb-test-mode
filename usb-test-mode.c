@@ -47,6 +47,8 @@ typedef struct {
     uint8_t bus;
     uint8_t addr;
     char path[32];                  // sysfs-style name, e.g. "usb1" or "1-2.3"
+    int ports;                      // downstream port count from sysfs, -1 if unknown
+    bool is_root;                   // root hub of a host controller
     struct libusb_device_descriptor desc;
 } DeviceInfo;
 
@@ -99,6 +101,21 @@ static void build_path(libusb_device *dev, char *out, size_t size) {
     int len = snprintf(out, size, "%u-%u", bus, ports[0]);
     for (int i = 1; i < n && len > 0 && (size_t)len < size; i++)
         len += snprintf(out + len, size - len, ".%u", ports[i]);
+}
+
+// Read the downstream port count from sysfs (readable without root).
+static int sysfs_port_count(const char *path) {
+    char file[96];
+    int n = -1;
+
+    snprintf(file, sizeof(file), "/sys/bus/usb/devices/%s/maxchild", path);
+    FILE *f = fopen(file, "r");
+    if (!f)
+        return -1;
+    if (fscanf(f, "%d", &n) != 1 || n <= 0)
+        n = -1;
+    fclose(f);
+    return n;
 }
 
 // Comparison function for qsort: Sort by Bus (Asc), then Address (Asc)
@@ -166,13 +183,19 @@ static bool read_int(const char *what, int min, int max, int *out) {
 }
 
 static void print_hub_table(const DeviceInfo *hubs, int nhubs) {
-    printf("\n%-4s %-10s %-10s %-15s %-10s %s\n", "ID", "Bus", "Address", "VID:PID", "Protocol", "Path");
-    printf("-------------------------------------------------------------------\n");
+    printf("\n%-4s %-10s %-10s %-15s %-10s %-6s %-6s %s\n",
+           "ID", "Bus", "Address", "VID:PID", "Protocol", "Ports", "Type", "Path");
+    printf("-----------------------------------------------------------------------------\n");
     for (int i = 0; i < nhubs; i++) {
-        printf("[%2d] Bus %03u    Addr %03u    %04x:%04x       USB %d.0    %s\n",
+        char ports[16] = "?";
+
+        if (hubs[i].ports > 0)
+            snprintf(ports, sizeof(ports), "%d", hubs[i].ports);
+        printf("[%2d] Bus %03u    Addr %03u    %04x:%04x       USB %d.0    %-6s %-6s %s\n",
                i, hubs[i].bus, hubs[i].addr,
                hubs[i].desc.idVendor, hubs[i].desc.idProduct,
-               is_usb3(&hubs[i].desc) ? 3 : 2, hubs[i].path);
+               is_usb3(&hubs[i].desc) ? 3 : 2, ports,
+               hubs[i].is_root ? "root" : "hub", hubs[i].path);
     }
 }
 
@@ -415,6 +438,8 @@ int main(int argc, char **argv) {
         hubs[nhubs].addr = libusb_get_device_address(dev_list[i]);
         hubs[nhubs].desc = desc;
         build_path(dev_list[i], hubs[nhubs].path, sizeof(hubs[nhubs].path));
+        hubs[nhubs].ports = sysfs_port_count(hubs[nhubs].path);
+        hubs[nhubs].is_root = libusb_get_parent(dev_list[i]) == NULL;
         nhubs++;
     }
 
