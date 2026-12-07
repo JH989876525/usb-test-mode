@@ -31,6 +31,7 @@
 // Port features
 #define FEAT_PORT_LINK_STATE 0x05
 #define FEAT_PORT_TEST       0x15
+#define FEAT_BH_PORT_RESET   0x1C   // USB 3.0 warm reset
 #define LINK_COMPLIANCE_MODE 0x0A
 
 // USB 2.0 Test Modes
@@ -66,6 +67,8 @@ static void print_usage(const char *bin_name) {
     printf("  -m, --mode N         USB 2.0 test mode (1:J, 2:K, 3:SE0, 4:Packet, 5:Force)\n");
     printf("                       Ignored for USB 3.0 hubs (always Compliance Mode)\n");
     printf("  -a, --auto           Auto mode: set all ports of the hub, high to low\n");
+    printf("  -r, --reset          USB 3.0 hubs only: warm-reset the port(s) instead, which should\n");
+    printf("                       leave Compliance Mode without resetting the system\n");
     printf("  -n, --dry-run        Show the control transfers without sending them (no root needed)\n");
     printf("  -y, --yes            Do not ask for confirmation\n");
     printf("  -V, --version        Display the software version\n");
@@ -325,12 +328,14 @@ static int get_hub_port_count(libusb_device_handle *handle, bool usb3) {
     return buf[2];
 }
 
-static int set_usb_test_mode(libusb_device_handle *handle, int test_mode, int port,
-                             uint16_t wValue, bool dry_run) {
+// Send SetPortFeature(wValue) to a port; "selector" goes in the high byte of wIndex
+// (test mode / link state, 0 if unused). "what" is printed after the port number.
+static int set_port_feature(libusb_device_handle *handle, int port, uint16_t wValue,
+                            int selector, const char *what, bool dry_run) {
     // Standard Hub/Port request constants
     uint8_t bmRequestType = 0x23;
     uint8_t bRequest = LIBUSB_REQUEST_SET_FEATURE;
-    uint16_t wIndex = (uint16_t)((test_mode << 8) | port);
+    uint16_t wIndex = (uint16_t)((selector << 8) | port);
 
     if (dry_run) {
         printf("  [DRY-RUN] Port %d: SET_FEATURE bmRequestType=0x%02X bRequest=0x%02X "
@@ -342,7 +347,7 @@ static int set_usb_test_mode(libusb_device_handle *handle, int test_mode, int po
                                       NULL, 0, CTL_TIMEOUT_MS);
 
     if (ret >= 0) {
-        printf("  [OK] Port %d entered test mode 0x%02X\n", port, test_mode);
+        printf("  [OK] Port %d %s\n", port, what);
     } else {
         fprintf(stderr, "  [FAIL] Port %d, Error: %s\n", port, libusb_strerror(ret));
     }
@@ -360,7 +365,7 @@ int main(int argc, char **argv) {
     int opt;
 
     // Options
-    bool auto_mode = false, list_only = false, assume_yes = false, json = false, dry_run = false;
+    bool auto_mode = false, list_only = false, assume_yes = false, json = false, dry_run = false, reset = false;
     bool by_vidpid = false, by_addr = false;
     const char *by_path = NULL;
     unsigned long sel_a = 0, sel_b = 0;
@@ -375,6 +380,7 @@ int main(int argc, char **argv) {
         {"path",    required_argument, 0, 't'},
         {"port",    required_argument, 0, 'p'},
         {"mode",    required_argument, 0, 'm'},
+        {"reset",   no_argument,       0, 'r'},
         {"dry-run", no_argument,       0, 'n'},
         {"yes",     no_argument,       0, 'y'},
         {"version", no_argument,       0, 'V'},
@@ -382,11 +388,12 @@ int main(int argc, char **argv) {
         {0, 0, 0, 0}
     };
 
-    while ((opt = getopt_long(argc, argv, "aljd:s:t:p:m:nyVh", long_options, NULL)) != -1) {
+    while ((opt = getopt_long(argc, argv, "aljd:s:t:p:m:rnyVh", long_options, NULL)) != -1) {
         switch (opt) {
             case 'a': auto_mode = true; break;
             case 'l': list_only = true; break;
             case 'j': json = true; break;
+            case 'r': reset = true; break;
             case 'n': dry_run = true; break;
             case 'y': assume_yes = true; break;
             case 'd':
@@ -424,6 +431,10 @@ int main(int argc, char **argv) {
     }
     if (json && !list_only) {
         fprintf(stderr, "Error: --json can only be used together with --list.\n");
+        return EXIT_FAILURE;
+    }
+    if (reset && opt_mode) {
+        fprintf(stderr, "Error: --reset and --mode cannot be used together.\n");
         return EXIT_FAILURE;
     }
     if (auto_mode && opt_port) {
@@ -545,11 +556,18 @@ int main(int argc, char **argv) {
         goto out;
     }
 
-    int test_mode;
+    int test_mode = 0;
     uint16_t wValue;
 
     // Determine Protocol and Mode
-    if (usb3) {
+    if (reset) {
+        if (!usb3) {
+            fprintf(stderr, "Error: --reset is only supported on USB 3.0 hubs. "
+                            "A USB 2.0 hub leaves test mode only by a power cycle.\n");
+            goto out;
+        }
+        wValue = FEAT_BH_PORT_RESET;
+    } else if (usb3) {
         if (opt_mode)
             fprintf(stderr, "Note: --mode is ignored for USB 3.0 hubs (Compliance Mode is used).\n");
         test_mode = LINK_COMPLIANCE_MODE;
@@ -579,25 +597,33 @@ int main(int argc, char **argv) {
         goto out;
 
     int failures = 0;
+    char what[48];
+
+    if (reset)
+        snprintf(what, sizeof(what), "warm reset requested");
+    else
+        snprintf(what, sizeof(what), "entered test mode 0x%02X", test_mode);
 
     if (auto_mode) {
-        printf("Auto-mode: Setting ports %d down to 1...\n", nports);
+        printf("Auto-mode: %s ports %d down to 1...\n", reset ? "Resetting" : "Setting", nports);
         for (int p = nports; p >= 1; p--) {
-            if (set_usb_test_mode(handle, test_mode, p, wValue, dry_run) < 0)
+            if (set_port_feature(handle, p, wValue, test_mode, what, dry_run) < 0)
                 failures++;
         }
     } else {
-        if (set_usb_test_mode(handle, test_mode, target_port, wValue, dry_run) < 0)
+        if (set_port_feature(handle, target_port, wValue, test_mode, what, dry_run) < 0)
             failures++;
     }
 
     if (failures > 0) {
-        fprintf(stderr, "\n%d port(s) failed to enter test mode.\n", failures);
+        fprintf(stderr, "\n%d port(s) failed.\n", failures);
         goto out;
     }
 
     if (dry_run)
         printf("\nDry run done. Nothing was sent to the hub.\n");
+    else if (reset)
+        printf("\nDone. The ports were warm-reset; check that the hub left Compliance Mode.\n");
     else
         printf("\nDone. Please reset the system to exit test mode.\n");
     rc = EXIT_SUCCESS;
