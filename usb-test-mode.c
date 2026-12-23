@@ -14,6 +14,7 @@
 #include <unistd.h>
 #include <stdbool.h>
 #include <getopt.h>
+#include <limits.h>
 
 #ifndef GIT_REVISION
 #define GIT_REVISION "unknown"
@@ -346,6 +347,61 @@ static bool confirm_disruption(libusb_device **list, ssize_t cnt, const DeviceIn
     return true;
 }
 
+// Host controller behind a bus, as the sysfs path of the parent of its root hub
+// ("usb1" and "usb2" of one xHCI controller share the same parent).
+static bool controller_of_bus(int bus, char *out, size_t size) {
+    char link[48], real[PATH_MAX];
+
+    snprintf(link, sizeof(link), "/sys/bus/usb/devices/usb%d", bus);
+    if (!realpath(link, real))
+        return false;
+    char *slash = strrchr(real, '/');
+    if (!slash)
+        return false;
+    *slash = '\0';
+    snprintf(out, size, "%s", real);
+    return true;
+}
+
+// Bus number of a USB 3.0 root hub on the same host controller as "bus", or 0 if none.
+static int usb3_bus_sharing_controller(const DeviceInfo *hubs, int nhubs, int bus) {
+    char mine[PATH_MAX], other[PATH_MAX];
+
+    if (!controller_of_bus(bus, mine, sizeof(mine)))
+        return 0;
+    for (int i = 0; i < nhubs; i++) {
+        if (hubs[i].is_root && is_usb3(&hubs[i].desc) && hubs[i].bus != bus &&
+            controller_of_bus(hubs[i].bus, other, sizeof(other)) && strcmp(mine, other) == 0)
+            return hubs[i].bus;
+    }
+    return 0;
+}
+
+// A USB 2.0 test mode on a root hub halts the whole host controller, which also drives
+// the USB 3.0 root hub next to it: Compliance Mode set there earlier is lost and its hubs
+// stop answering until the system is reset. Warn before that happens. "sel" is the one hub
+// to be set, or NULL for the whole system (every USB 2.0 root hub). Returns the number
+// of USB 2.0 root hubs affected; the caller's confirmation prompt follows.
+static int warn_shared_controller(const DeviceInfo *hubs, int nhubs, const DeviceInfo *sel) {
+    int shared = 0;
+
+    for (int i = 0; i < nhubs; i++) {
+        if (!hubs[i].is_root || is_usb3(&hubs[i].desc) || (sel && sel != &hubs[i]))
+            continue;
+        int bus3 = usb3_bus_sharing_controller(hubs, nhubs, hubs[i].bus);
+        if (!bus3)
+            continue;
+        if (shared++ == 0)
+            printf("\nWARNING: a USB 2.0 test mode on a root hub halts its whole host controller.\n");
+        printf("  - %s (Bus %03u) shares its controller with USB 3.0 Bus %03u: Compliance Mode set\n"
+               "    there is lost and that bus stops responding until the system is reset.\n",
+               hubs[i].path, hubs[i].bus, bus3);
+    }
+    if (shared)
+        printf("  Test USB 3.0 and USB 2.0 in separate runs, resetting the system in between.\n");
+    return shared;
+}
+
 // Query the number of downstream ports from the hub descriptor.
 // Returns the port count (>0), or a negative libusb error / -1 on bad data.
 static int get_hub_port_count(libusb_device_handle *handle, bool usb3) {
@@ -659,6 +715,8 @@ int main(int argc, char **argv) {
     if (auto_mode && !by_vidpid && !by_addr && !by_path) {
         if (dry_run)
             printf("DRY-RUN: no control transfer will be sent.\n");
+        if (auto_usb == 2 && !reset)
+            warn_shared_controller(hubs, nhubs, NULL);
         if (!confirm_disruption(dev_list, cnt, NULL, 0, auto_usb, assume_yes || dry_run))
             goto out;
 
@@ -771,6 +829,8 @@ int main(int argc, char **argv) {
             goto out;
     }
 
+    if (!usb3)
+        warn_shared_controller(hubs, nhubs, &hubs[selection]);
     if (!confirm_disruption(dev_list, cnt, &hubs[selection], target_port, auto_usb,
                            assume_yes || dry_run))
         goto out;
