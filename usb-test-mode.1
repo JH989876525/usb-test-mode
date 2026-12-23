@@ -43,7 +43,11 @@ Ignored for USB 3.0 hubs.
 Without \fB\-d\fR, \fB\-s\fR or \fB\-t\fR, put every hub of the system into test mode,
 starting at the end of the tree: a hub is set only after all the hubs below it,
 so the root hubs come last. Each hub uses its own mode (USB 3.0: Compliance Mode,
-USB 2.0: Packet unless \fB\-m\fR is given). With one of those options, set all
+USB 2.0: Packet unless \fB\-m\fR is given). A USB 2.0 root hub that shares its xHCI
+controller with a USB 3.0 root hub is skipped, because the kernel powers off and
+halts the whole controller before it sets a USB 2.0 test mode, which would undo
+Compliance Mode on the USB 3.0 ports; select it with \fB\-t\fR to test it on its own.
+With one of those options, set all
 ports of that hub only. Ports are set from the highest to 1. Cannot be combined
 with \fB\-p\fR.
 .TP

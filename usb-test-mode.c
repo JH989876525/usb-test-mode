@@ -14,6 +14,7 @@
 #include <unistd.h>
 #include <stdbool.h>
 #include <getopt.h>
+#include <limits.h>
 
 #ifndef GIT_REVISION
 #define GIT_REVISION "unknown"
@@ -51,6 +52,7 @@ typedef struct {
     int ports;                      // downstream port count from sysfs, -1 if unknown
     bool is_root;                   // root hub of a host controller
     int depth;                      // hubs between it and the host controller, 0 for a root hub
+    char ctrl[PATH_MAX];            // sysfs directory of the host controller (root hubs only), "" if unknown
     struct libusb_device_descriptor desc;
 } DeviceInfo;
 
@@ -84,7 +86,9 @@ static void print_usage(const char *bin_name) {
     printf("  3. Ports are initialized from High (N) to Low (1),\n");
     printf("     where N is the port count reported by the hub.\n");
     printf("  4. Auto Mode on the whole system starts at the end of the tree: a hub is set\n");
-    printf("     only after every hub below it, so the root hubs come last.\n\n");
+    printf("     only after every hub below it, so the root hubs come last. A USB 2.0 root hub\n");
+    printf("     that shares its xHCI controller with a USB 3.0 root hub is skipped, because\n");
+    printf("     its test mode powers off the whole controller (select it with -t instead).\n\n");
     printf("Examples:\n");
     printf("  sudo %s -l\n", bin_name);
     printf("  sudo %s -s 1:3 -p 2 -m 4 -y\n", bin_name);
@@ -113,6 +117,31 @@ static void build_path(libusb_device *dev, char *out, size_t size) {
     int len = snprintf(out, size, "%u-%u", bus, ports[0]);
     for (int i = 1; i < n && len > 0 && (size_t)len < size; i++)
         len += snprintf(out + len, size - len, ".%u", ports[i]);
+}
+
+// Find the host controller a root hub belongs to: the sysfs directory that holds it. The
+// USB 2.0 and the USB 3.0 root hub of one xHCI controller (usb1/usb2) share it.
+static void sysfs_controller(const char *path, char *out, size_t size) {
+    char link[96], real[PATH_MAX];
+    char *slash;
+
+    out[0] = '\0';
+    snprintf(link, sizeof(link), "/sys/bus/usb/devices/%s", path);
+    if (!realpath(link, real) || !(slash = strrchr(real, '/')) || slash == real)
+        return;
+    *slash = '\0';
+    snprintf(out, size, "%s", real);
+}
+
+// True if a USB 3.0 root hub of the same host controller as "hub" is among the hubs.
+static bool has_usb3_sibling(const DeviceInfo *hubs, int nhubs, const DeviceInfo *hub) {
+    if (!hub->ctrl[0])
+        return false;
+    for (int i = 0; i < nhubs; i++) {
+        if (hubs[i].is_root && is_usb3(&hubs[i].desc) && strcmp(hubs[i].ctrl, hub->ctrl) == 0)
+            return true;
+    }
+    return false;
 }
 
 // Read the downstream port count from sysfs (readable without root).
@@ -412,6 +441,15 @@ static int run_system(DeviceInfo *hubs, int nhubs, bool reset, int opt_mode, boo
             printf("  Skipped: --reset is only supported on USB 3.0 hubs.\n");
             continue;
         }
+        // The kernel (xhci_enter_test_mode) powers off every port of the controller and halts
+        // it before it sets a USB 2.0 test mode, so the USB 3.0 ports of that controller would
+        // lose Compliance Mode, or never get it if they come later.
+        if (!usb3 && hub->is_root && has_usb3_sibling(hubs, nhubs, hub)) {
+            printf("  Skipped: USB 2.0 test mode on this xHCI root hub powers off and halts the whole\n"
+                   "  controller, which would undo Compliance Mode on its USB 3.0 root hub.\n"
+                   "  Select it with -t %s to test it on its own.\n", hub->path);
+            continue;
+        }
         if (reset) {
             wValue = FEAT_BH_PORT_RESET;
         } else if (usb3) {
@@ -589,6 +627,8 @@ int main(int argc, char **argv) {
         uint8_t nums[8];
         int depth = libusb_get_port_numbers(dev_list[i], nums, sizeof(nums));
         hubs[nhubs].depth = depth > 0 ? depth : 0;
+        if (hubs[nhubs].is_root)
+            sysfs_controller(hubs[nhubs].path, hubs[nhubs].ctrl, sizeof(hubs[nhubs].ctrl));
         nhubs++;
     }
 

@@ -43,6 +43,7 @@ Reset the power of system between each test.
 - `Auto mode` : Auto select test mode and put every hub of the system into compliance mode.
   The tree is walked from the end: a hub is set only after all hubs below it, so the root hubs are the last ones.
   Each hub uses its own mode (USB 3.0: Compliance Mode, USB 2.0: Packet unless `-m` is given), ports from the highest to 1.
+  A USB 2.0 root hub that shares its xHCI controller with a USB 3.0 root hub (e.g. `usb1`/`usb2`) is skipped: the kernel powers off and halts the whole controller before it sets a USB 2.0 test mode, which would undo Compliance Mode on the USB 3.0 ports. Select that root hub with `-t` to test it on its own.
     ```bash
     sudo ./usb-test-mode -a
     ```
