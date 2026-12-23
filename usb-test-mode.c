@@ -14,7 +14,6 @@
 #include <unistd.h>
 #include <stdbool.h>
 #include <getopt.h>
-#include <limits.h>
 
 #ifndef GIT_REVISION
 #define GIT_REVISION "unknown"
@@ -52,7 +51,6 @@ typedef struct {
     int ports;                      // downstream port count from sysfs, -1 if unknown
     bool is_root;                   // root hub of a host controller
     int depth;                      // hubs between it and the host controller, 0 for a root hub
-    char ctrl[PATH_MAX];            // sysfs directory of the host controller (root hubs only), "" if unknown
     struct libusb_device_descriptor desc;
 } DeviceInfo;
 
@@ -69,9 +67,12 @@ static void print_usage(const char *bin_name) {
     printf("  -p, --port N         Port to put into test mode\n");
     printf("  -m, --mode N         USB 2.0 test mode (1:J, 2:K, 3:SE0, 4:Packet, 5:Force)\n");
     printf("                       Ignored for USB 3.0 hubs (always Compliance Mode)\n");
-    printf("  -a, --auto           Auto mode: without -d/-s/-t, put every hub of the system into\n");
-    printf("                       test mode, deepest hubs first and root hubs last; with -d/-s/-t,\n");
-    printf("                       set all ports of that hub only. Ports go from high to low\n");
+    printf("  -a, --auto[=USB]     Auto mode on the hubs of one USB version: 3 (default) puts USB 3.0\n");
+    printf("                       hubs into Compliance Mode, 2 puts USB 2.0 hubs into test mode\n");
+    printf("                       (Packet unless -m is given). Without -d/-s/-t, set every such hub\n");
+    printf("                       of the system, deepest hubs first and root hubs last; with -d/-s/-t,\n");
+    printf("                       set all ports of that hub only. Ports go from high to low.\n");
+    printf("                       Hubs of the other version are left untouched\n");
     printf("  -r, --reset          USB 3.0 hubs only: warm-reset the port(s) instead, which should\n");
     printf("                       leave Compliance Mode without resetting the system\n");
     printf("  -n, --dry-run        Show the control transfers without sending them (no root needed)\n");
@@ -81,20 +82,21 @@ static void print_usage(const char *bin_name) {
     printf("Anything not given on the command line is asked interactively.\n\n");
     printf("Description:\n");
     printf("  1. Lists USB hubs sorted by Bus and Address.\n");
-    printf("  2. In Auto Mode, USB 3.0 hubs enter Compliance Mode,\n");
-    printf("     and USB 2.0 hubs enter Packet Test Mode (unless -m is given).\n");
+    printf("  2. Auto Mode sets the hubs of one USB version only: -a / -a 3 puts USB 3.0 hubs\n");
+    printf("     into Compliance Mode, -a 2 puts USB 2.0 hubs into Packet Test Mode (or -m).\n");
+    printf("     The two are not mixed: on an xHCI controller a USB 2.0 test mode powers off\n");
+    printf("     and halts the whole controller, which undoes Compliance Mode.\n");
     printf("  3. Ports are initialized from High (N) to Low (1),\n");
     printf("     where N is the port count reported by the hub.\n");
     printf("  4. Auto Mode on the whole system starts at the end of the tree: a hub is set\n");
-    printf("     only after every hub below it, so the root hubs come last. A USB 2.0 root hub\n");
-    printf("     that shares its xHCI controller with a USB 3.0 root hub is skipped, because\n");
-    printf("     its test mode powers off the whole controller (select it with -t instead).\n\n");
+    printf("     only after every hub below it, so the root hubs come last.\n\n");
     printf("Examples:\n");
     printf("  sudo %s -l\n", bin_name);
     printf("  sudo %s -s 1:3 -p 2 -m 4 -y\n", bin_name);
     printf("  sudo %s -t 1-2.3 -p 2 -m 4 -y\n", bin_name);
     printf("  sudo %s -d 05e3:0610 -a -y\n", bin_name);
     printf("  sudo %s -a -y\n", bin_name);
+    printf("  sudo %s -a 2 -m 4 -y\n", bin_name);
 }
 
 /* --- Utility Functions --- */
@@ -117,31 +119,6 @@ static void build_path(libusb_device *dev, char *out, size_t size) {
     int len = snprintf(out, size, "%u-%u", bus, ports[0]);
     for (int i = 1; i < n && len > 0 && (size_t)len < size; i++)
         len += snprintf(out + len, size - len, ".%u", ports[i]);
-}
-
-// Find the host controller a root hub belongs to: the sysfs directory that holds it. The
-// USB 2.0 and the USB 3.0 root hub of one xHCI controller (usb1/usb2) share it.
-static void sysfs_controller(const char *path, char *out, size_t size) {
-    char link[96], real[PATH_MAX];
-    char *slash;
-
-    out[0] = '\0';
-    snprintf(link, sizeof(link), "/sys/bus/usb/devices/%s", path);
-    if (!realpath(link, real) || !(slash = strrchr(real, '/')) || slash == real)
-        return;
-    *slash = '\0';
-    snprintf(out, size, "%s", real);
-}
-
-// True if a USB 3.0 root hub of the same host controller as "hub" is among the hubs.
-static bool has_usb3_sibling(const DeviceInfo *hubs, int nhubs, const DeviceInfo *hub) {
-    if (!hub->ctrl[0])
-        return false;
-    for (int i = 0; i < nhubs; i++) {
-        if (hubs[i].is_root && is_usb3(&hubs[i].desc) && strcmp(hubs[i].ctrl, hub->ctrl) == 0)
-            return true;
-    }
-    return false;
 }
 
 // Read the downstream port count from sysfs (readable without root).
@@ -319,9 +296,9 @@ static int port_below_hub(libusb_device *dev, const libusb_device *hub) {
 
 // Warn that the test may disconnect devices below the hub (all of them, or only
 // those below "port" when it is not 0) and ask to continue. A NULL hub means the whole
-// system: every device that hangs from a hub.
-static bool confirm_disruption(libusb_device **list, ssize_t cnt,
-                               const DeviceInfo *hub, int port, bool assume_yes) {
+// system in auto mode: every device that hangs from a hub of USB version "usb" (2 or 3).
+static bool confirm_disruption(libusb_device **list, ssize_t cnt, const DeviceInfo *hub,
+                               int port, int usb, bool assume_yes) {
     int children = 0;
 
     for (ssize_t i = 0; i < cnt; i++) {
@@ -332,7 +309,11 @@ static bool confirm_disruption(libusb_device **list, ssize_t cnt,
             if (via == 0 || (port && via != port))
                 continue;
         } else {
-            if (!libusb_get_parent(list[i]))
+            libusb_device *parent = libusb_get_parent(list[i]);
+            struct libusb_device_descriptor pd;
+
+            if (!parent || libusb_get_device_descriptor(parent, &pd) != 0 ||
+                (is_usb3(&pd) ? 3 : 2) != usb)
                 continue;
             via = libusb_get_port_number(list[i]);
         }
@@ -343,7 +324,7 @@ static bool confirm_disruption(libusb_device **list, ssize_t cnt,
         if (children == 0)
             printf("\nWARNING: entering test mode may disconnect the devices below %s\n"
                    "(keyboard, mouse, network adapter, storage...):\n",
-                   port ? "this port" : hub ? "this hub" : "any hub");
+                   port ? "this port" : hub ? "this hub" : usb == 3 ? "any USB 3.0 hub" : "any USB 2.0 hub");
         printf("  - Bus %03u Addr %03u  %04x:%04x  (hub port %d)\n", libusb_get_bus_number(list[i]),
                libusb_get_device_address(list[i]), d.idVendor, d.idProduct, via);
         children++;
@@ -416,40 +397,40 @@ static void describe_request(char *what, size_t size, bool reset, int test_mode)
         snprintf(what, size, "entered test mode 0x%02X", test_mode);
 }
 
-// Auto mode on the whole system: every hub, deepest first, root hubs last.
-// Each hub uses its own request (USB 3.0: Compliance Mode, USB 2.0: opt_mode or Packet).
-// A hub that fails is reported and skipped; returns the number of failures.
-static int run_system(DeviceInfo *hubs, int nhubs, bool reset, int opt_mode, bool dry_run) {
-    int failures = 0;
+// Auto mode on the whole system: every hub of USB version "usb" (2 or 3), deepest first,
+// root hubs last. USB 3.0: Compliance Mode (or warm reset); USB 2.0: opt_mode or Packet.
+// Hubs of the other version are left untouched.
+// A hub that fails is reported and skipped; returns the number of failures, -1 if there
+// is no hub of that version at all.
+static int run_system(DeviceInfo *hubs, int nhubs, int usb, bool reset, int opt_mode,
+                      bool dry_run) {
+    bool usb3 = usb == 3;
+    int failures = 0, nsel = 0;
+
+    for (int i = 0; i < nhubs; i++)
+        nsel += is_usb3(&hubs[i].desc) == usb3;
+    if (nsel == 0) {
+        fprintf(stderr, "Error: no USB %d.0 hub found.\n", usb);
+        return -1;
+    }
 
     qsort(hubs, nhubs, sizeof(DeviceInfo), compare_leaf_first);
-    printf("Auto-mode: %s %d hub(s), deepest first, root hubs last.\n",
-           reset ? "resetting" : "setting", nhubs);
+    printf("Auto-mode: %s %d USB %d.0 hub(s), deepest first, root hubs last.\n",
+           reset ? "resetting" : "setting", nsel, usb);
 
     for (int i = 0; i < nhubs; i++) {
         const DeviceInfo *hub = &hubs[i];
-        bool usb3 = is_usb3(&hub->desc);
         libusb_device_handle *handle = NULL;
         char what[48];
         uint16_t wValue;
         int test_mode = 0, nports, err;
 
-        printf("\nHub %s (Bus %03u Addr %03u %04x:%04x, USB %d.0)\n", hub->path, hub->bus,
-               hub->addr, hub->desc.idVendor, hub->desc.idProduct, usb3 ? 3 : 2);
+        if (is_usb3(&hub->desc) != usb3)
+            continue;
 
-        if (reset && !usb3) {
-            printf("  Skipped: --reset is only supported on USB 3.0 hubs.\n");
-            continue;
-        }
-        // The kernel (xhci_enter_test_mode) powers off every port of the controller and halts
-        // it before it sets a USB 2.0 test mode, so the USB 3.0 ports of that controller would
-        // lose Compliance Mode, or never get it if they come later.
-        if (!usb3 && hub->is_root && has_usb3_sibling(hubs, nhubs, hub)) {
-            printf("  Skipped: USB 2.0 test mode on this xHCI root hub powers off and halts the whole\n"
-                   "  controller, which would undo Compliance Mode on its USB 3.0 root hub.\n"
-                   "  Select it with -t %s to test it on its own.\n", hub->path);
-            continue;
-        }
+        printf("\nHub %s (Bus %03u Addr %03u %04x:%04x, USB %d.0)\n", hub->path, hub->bus,
+               hub->addr, hub->desc.idVendor, hub->desc.idProduct, usb);
+
         if (reset) {
             wValue = FEAT_BH_PORT_RESET;
         } else if (usb3) {
@@ -508,12 +489,13 @@ int main(int argc, char **argv) {
     // Options
     bool auto_mode = false, list_only = false, assume_yes = false, json = false, dry_run = false, reset = false;
     bool by_vidpid = false, by_addr = false;
+    int auto_usb = 3;                    // USB version auto mode works on
     const char *by_path = NULL;
     unsigned long sel_a = 0, sel_b = 0;
     int opt_port = 0, opt_mode = 0;      // 0 = not given
 
     static const struct option long_options[] = {
-        {"auto",    no_argument,       0, 'a'},
+        {"auto",    optional_argument, 0, 'a'},
         {"list",    no_argument,       0, 'l'},
         {"json",    no_argument,       0, 'j'},
         {"device",  required_argument, 0, 'd'},
@@ -529,9 +511,18 @@ int main(int argc, char **argv) {
         {0, 0, 0, 0}
     };
 
-    while ((opt = getopt_long(argc, argv, "aljd:s:t:p:m:rnyVh", long_options, NULL)) != -1) {
+    while ((opt = getopt_long(argc, argv, "a::ljd:s:t:p:m:rnyVh", long_options, NULL)) != -1) {
         switch (opt) {
-            case 'a': auto_mode = true; break;
+            case 'a':
+                auto_mode = true;
+                // getopt only sees an optional argument written as -a2 / --auto=2;
+                // also take "-a 2" / "--auto 3" when the next word is a USB version.
+                if (!optarg && optind < argc &&
+                    (strcmp(argv[optind], "2") == 0 || strcmp(argv[optind], "3") == 0))
+                    optarg = argv[optind++];
+                if (optarg && !parse_int_arg(optarg, "USB version for --auto", 2, 3, &auto_usb))
+                    return EXIT_FAILURE;
+                break;
             case 'l': list_only = true; break;
             case 'j': json = true; break;
             case 'r': reset = true; break;
@@ -566,6 +557,10 @@ int main(int argc, char **argv) {
         }
     }
 
+    if (optind < argc) {
+        fprintf(stderr, "Error: unexpected argument '%s' (--auto takes 2 or 3).\n", argv[optind]);
+        return EXIT_FAILURE;
+    }
     if ((by_vidpid + by_addr + (by_path != NULL)) > 1) {
         fprintf(stderr, "Error: --device, --address and --path cannot be used together.\n");
         return EXIT_FAILURE;
@@ -580,6 +575,15 @@ int main(int argc, char **argv) {
     }
     if (auto_mode && opt_port) {
         fprintf(stderr, "Error: --auto and --port cannot be used together.\n");
+        return EXIT_FAILURE;
+    }
+    if (auto_mode && auto_usb == 3 && opt_mode) {
+        fprintf(stderr, "Error: --auto=3 sets USB 3.0 hubs (Compliance Mode only); "
+                        "use --auto=2 with --mode.\n");
+        return EXIT_FAILURE;
+    }
+    if (auto_mode && auto_usb == 2 && reset) {
+        fprintf(stderr, "Error: --reset is only supported on USB 3.0 hubs; it cannot be used with --auto=2.\n");
         return EXIT_FAILURE;
     }
 
@@ -627,8 +631,6 @@ int main(int argc, char **argv) {
         uint8_t nums[8];
         int depth = libusb_get_port_numbers(dev_list[i], nums, sizeof(nums));
         hubs[nhubs].depth = depth > 0 ? depth : 0;
-        if (hubs[nhubs].is_root)
-            sysfs_controller(hubs[nhubs].path, hubs[nhubs].ctrl, sizeof(hubs[nhubs].ctrl));
         nhubs++;
     }
 
@@ -657,11 +659,13 @@ int main(int argc, char **argv) {
     if (auto_mode && !by_vidpid && !by_addr && !by_path) {
         if (dry_run)
             printf("DRY-RUN: no control transfer will be sent.\n");
-        if (!confirm_disruption(dev_list, cnt, NULL, 0, assume_yes || dry_run))
+        if (!confirm_disruption(dev_list, cnt, NULL, 0, auto_usb, assume_yes || dry_run))
             goto out;
 
-        int failures = run_system(hubs, nhubs, reset, opt_mode, dry_run);
+        int failures = run_system(hubs, nhubs, auto_usb, reset, opt_mode, dry_run);
 
+        if (failures < 0)
+            goto out;
         if (failures > 0) {
             fprintf(stderr, "\n%d failure(s).\n", failures);
             goto out;
@@ -695,6 +699,12 @@ int main(int argc, char **argv) {
 
     bool usb3 = is_usb3(&hubs[selection].desc);
     int nports;
+
+    if (auto_mode && (usb3 ? 3 : 2) != auto_usb) {
+        fprintf(stderr, "Error: this is a USB %d.0 hub; auto mode is set to USB %d.0 (use -a %d).\n",
+                usb3 ? 3 : 2, auto_usb, usb3 ? 3 : 2);
+        goto out;
+    }
 
     if (dry_run) {
         // Nothing is sent, so the hub is not opened: use the port count from sysfs.
@@ -761,7 +771,7 @@ int main(int argc, char **argv) {
             goto out;
     }
 
-    if (!confirm_disruption(dev_list, cnt, &hubs[selection], target_port,
+    if (!confirm_disruption(dev_list, cnt, &hubs[selection], target_port, auto_usb,
                            assume_yes || dry_run))
         goto out;
 
