@@ -66,6 +66,8 @@ Anything not given on the command line is asked interactively, so the tool can a
 | `-y`, `--yes` | Skip the confirmation prompt. |
 | `-V`, `--version` | Print the software version and exit. |
 
+Status words (`[OK]`, `[FAIL]`, `WARNING:`, `Error:`, ...) are colored when the output is a terminal. Piped output stays plain; set `NO_COLOR` to turn colors off.
+
 Examples:
 ```bash
 ./usb-test-mode -l                         # list hubs

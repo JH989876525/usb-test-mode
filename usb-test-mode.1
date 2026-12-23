@@ -76,6 +76,10 @@ sudo usb-test-mode \-d 05e3:0610 \-a \-y
 sudo usb-test-mode \-a \-y
 sudo usb-test-mode \-a 2 \-m 4 \-y
 .fi
+.SH ENVIRONMENT
+.TP
+.B NO_COLOR
+If set and not empty, status words are not colored. Colors are only used when the output is a terminal.
 .SH EXIT STATUS
 0 on success, non-zero on any error or when a port failed to enter test mode.
 .SH SEE ALSO

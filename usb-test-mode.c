@@ -15,6 +15,7 @@
 #include <stdbool.h>
 #include <getopt.h>
 #include <limits.h>
+#include <stdarg.h>
 
 #ifndef GIT_REVISION
 #define GIT_REVISION "unknown"
@@ -183,13 +184,66 @@ static bool parse_pair(const char *s, int base, unsigned long max,
     return true;
 }
 
+// Colored status output. Colors are used only when the stream is a terminal, TERM is not
+// "dumb" and NO_COLOR is unset, so piped / scripted output stays plain.
+static const struct { const char *text; const char *color; } color_tokens[] = {
+    {"Error:", "1;31"}, {"Failed", "1;31"}, {"[FAIL]", "1;31"}, {"[OK]", "1;32"},
+    {"Done.", "1;32"}, {"[DRY-RUN]", "36"}, {"DRY-RUN:", "36"}, {"Dry run done.", "36"},
+    {"WARNING:", "1;33"}, {"Note:", "33"}, {"Aborted.", "33"},
+};
+
+static bool use_color(FILE *f) {
+    const char *term = getenv("TERM"), *no_color = getenv("NO_COLOR");
+
+    if ((no_color && *no_color) || (term && !strcmp(term, "dumb")))
+        return false;
+    return isatty(fileno(f));
+}
+
+// printf() to "f" that colors a status word (see color_tokens) at the start of a line.
+static void say(FILE *f, const char *fmt, ...) {
+    char buf[1024];
+    va_list ap;
+
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+
+    if (!use_color(f)) {
+        fputs(buf, f);
+        return;
+    }
+    for (const char *p = buf; *p;) {
+        const char *q = p;
+
+        while (*q == ' ')
+            q++;
+        fwrite(p, 1, (size_t)(q - p), f);
+        p = q;
+        for (size_t i = 0; i < sizeof(color_tokens) / sizeof(color_tokens[0]); i++) {
+            size_t n = strlen(color_tokens[i].text);
+
+            if (!strncmp(p, color_tokens[i].text, n)) {
+                fprintf(f, "\033[%sm%s\033[0m", color_tokens[i].color, color_tokens[i].text);
+                p += n;
+                break;
+            }
+        }
+        // Copy the rest of the line
+        const char *nl = strchr(p, '\n');
+        size_t len = nl ? (size_t)(nl - p) + 1 : strlen(p);
+        fwrite(p, 1, len, f);
+        p += len;
+    }
+}
+
 // Parse a command line integer argument within [min, max].
 static bool parse_int_arg(const char *s, const char *what, int min, int max, int *out) {
     char *end;
     unsigned long v;
 
     if (!parse_ulong(s, 10, (unsigned long)max, &end, &v) || *end != '\0' || (int)v < min) {
-        fprintf(stderr, "Error: invalid %s '%s' (expected %d-%d).\n", what, s, min, max);
+        say(stderr, "Error: invalid %s '%s' (expected %d-%d).\n", what, s, min, max);
         return false;
     }
     *out = (int)v;
@@ -201,11 +255,11 @@ static bool read_int(const char *what, int min, int max, int *out) {
     int v;
 
     if (scanf("%d", &v) != 1) {
-        fprintf(stderr, "Error: Invalid input. Please enter a number.\n");
+        say(stderr, "Error: Invalid input. Please enter a number.\n");
         return false;
     }
     if (v < min || v > max) {
-        fprintf(stderr, "Error: %s must be between %d and %d.\n", what, min, max);
+        say(stderr, "Error: %s must be between %d and %d.\n", what, min, max);
         return false;
     }
     *out = v;
@@ -249,7 +303,7 @@ static int find_hub_by_path(const DeviceInfo *hubs, int nhubs, const char *path)
         if (strcmp(hubs[i].path, path) == 0)
             return i;
     }
-    fprintf(stderr, "Error: no USB hub at path '%s'. Use --list to see available hubs.\n", path);
+    say(stderr, "Error: no USB hub at path '%s'. Use --list to see available hubs.\n", path);
     return -1;
 }
 
@@ -270,15 +324,15 @@ static int find_hub(const DeviceInfo *hubs, int nhubs, bool by_vidpid,
 
     if (matches == 0) {
         if (by_vidpid)
-            fprintf(stderr, "Error: no USB hub matches VID:PID %04lx:%04lx. "
+            say(stderr, "Error: no USB hub matches VID:PID %04lx:%04lx. "
                             "Use --list to see available hubs.\n", a, b);
         else
-            fprintf(stderr, "Error: no USB hub matches bus %lu address %lu. "
+            say(stderr, "Error: no USB hub matches bus %lu address %lu. "
                             "Use --list to see available hubs.\n", a, b);
         return -1;
     }
     if (matches > 1) {
-        fprintf(stderr, "Error: %d hubs match VID:PID %04lx:%04lx. Use --address BUS:ADDR instead.\n",
+        say(stderr, "Error: %d hubs match VID:PID %04lx:%04lx. Use --address BUS:ADDR instead.\n",
                 matches, a, b);
         return -1;
     }
@@ -323,7 +377,7 @@ static bool confirm_disruption(libusb_device **list, ssize_t cnt, const DeviceIn
         if (libusb_get_device_descriptor(list[i], &d) != 0)
             continue;
         if (children == 0)
-            printf("\nWARNING: entering test mode may disconnect the devices below %s\n"
+            say(stdout, "\nWARNING: entering test mode may disconnect the devices below %s\n"
                    "(keyboard, mouse, network adapter, storage...):\n",
                    port ? "this port" : hub ? "this hub" : usb == 3 ? "any USB 3.0 hub" : "any USB 2.0 hub");
         printf("  - Bus %03u Addr %03u  %04x:%04x  (hub port %d)\n", libusb_get_bus_number(list[i]),
@@ -331,7 +385,7 @@ static bool confirm_disruption(libusb_device **list, ssize_t cnt, const DeviceIn
         children++;
     }
     if (children == 0)
-        printf("\nNote: the hub can only leave test mode by resetting the system.\n");
+        say(stdout, "\nNote: the hub can only leave test mode by resetting the system.\n");
 
     // Never block scripts: only ask when a person is at the terminal.
     if (assume_yes || !isatty(STDIN_FILENO))
@@ -341,7 +395,7 @@ static bool confirm_disruption(libusb_device **list, ssize_t cnt, const DeviceIn
     printf("Continue? [y/N]: ");
     fflush(stdout);
     if (scanf(" %c", &c) != 1 || (c != 'y' && c != 'Y')) {
-        printf("Aborted.\n");
+        say(stdout, "Aborted.\n");
         return false;
     }
     return true;
@@ -392,7 +446,7 @@ static int warn_shared_controller(const DeviceInfo *hubs, int nhubs, const Devic
         if (!bus3)
             continue;
         if (shared++ == 0)
-            printf("\nWARNING: a USB 2.0 test mode on a root hub halts its whole host controller.\n");
+            say(stdout, "\nWARNING: a USB 2.0 test mode on a root hub halts its whole host controller.\n");
         printf("  - %s (Bus %03u) shares its controller with USB 3.0 Bus %03u: Compliance Mode set\n"
                "    there is lost and that bus stops responding until the system is reset.\n",
                hubs[i].path, hubs[i].bus, bus3);
@@ -429,7 +483,7 @@ static int set_port_feature(libusb_device_handle *handle, int port, uint16_t wVa
     uint16_t wIndex = (uint16_t)((selector << 8) | port);
 
     if (dry_run) {
-        printf("  [DRY-RUN] Port %d: SET_FEATURE bmRequestType=0x%02X bRequest=0x%02X "
+        say(stdout, "  [DRY-RUN] Port %d: SET_FEATURE bmRequestType=0x%02X bRequest=0x%02X "
                "wValue=0x%04X wIndex=0x%04X\n", port, bmRequestType, bRequest, wValue, wIndex);
         return 0;
     }
@@ -438,9 +492,9 @@ static int set_port_feature(libusb_device_handle *handle, int port, uint16_t wVa
                                       NULL, 0, CTL_TIMEOUT_MS);
 
     if (ret >= 0) {
-        printf("  [OK] Port %d %s\n", port, what);
+        say(stdout, "  [OK] Port %d %s\n", port, what);
     } else {
-        fprintf(stderr, "  [FAIL] Port %d, Error: %s\n", port, libusb_strerror(ret));
+        say(stderr, "  [FAIL] Port %d, Error: %s\n", port, libusb_strerror(ret));
     }
     return ret;
 }
@@ -466,7 +520,7 @@ static int run_system(DeviceInfo *hubs, int nhubs, int usb, bool reset, int opt_
     for (int i = 0; i < nhubs; i++)
         nsel += is_usb3(&hubs[i].desc) == usb3;
     if (nsel == 0) {
-        fprintf(stderr, "Error: no USB %d.0 hub found.\n", usb);
+        say(stderr, "Error: no USB %d.0 hub found.\n", usb);
         return -1;
     }
 
@@ -500,20 +554,20 @@ static int run_system(DeviceInfo *hubs, int nhubs, int usb, bool reset, int opt_
         if (dry_run) {
             nports = hub->ports;
             if (nports < 0) {
-                fprintf(stderr, "  [FAIL] cannot read the port count of %s from sysfs.\n", hub->path);
+                say(stderr, "  [FAIL] cannot read the port count of %s from sysfs.\n", hub->path);
                 failures++;
                 continue;
             }
         } else {
             err = libusb_open(hub->dev, &handle);
             if (err != 0) {
-                fprintf(stderr, "  [FAIL] cannot open %s: %s\n", hub->path, libusb_strerror(err));
+                say(stderr, "  [FAIL] cannot open %s: %s\n", hub->path, libusb_strerror(err));
                 failures++;
                 continue;
             }
             nports = get_hub_port_count(handle, usb3);
             if (nports < 0) {
-                fprintf(stderr, "  [FAIL] cannot read the hub descriptor of %s: %s\n", hub->path,
+                say(stderr, "  [FAIL] cannot read the hub descriptor of %s: %s\n", hub->path,
                         nports == -1 ? "invalid descriptor" : libusb_strerror(nports));
                 libusb_close(handle);
                 failures++;
@@ -586,14 +640,14 @@ int main(int argc, char **argv) {
             case 'y': assume_yes = true; break;
             case 'd':
                 if (!parse_pair(optarg, 16, 0xFFFF, &sel_a, &sel_b)) {
-                    fprintf(stderr, "Error: invalid VID:PID '%s' (expected hex, e.g. 05e3:0610).\n", optarg);
+                    say(stderr, "Error: invalid VID:PID '%s' (expected hex, e.g. 05e3:0610).\n", optarg);
                     return EXIT_FAILURE;
                 }
                 by_vidpid = true;
                 break;
             case 's':
                 if (!parse_pair(optarg, 10, 255, &sel_a, &sel_b)) {
-                    fprintf(stderr, "Error: invalid BUS:ADDR '%s' (expected decimal, e.g. 1:3).\n", optarg);
+                    say(stderr, "Error: invalid BUS:ADDR '%s' (expected decimal, e.g. 1:3).\n", optarg);
                     return EXIT_FAILURE;
                 }
                 by_addr = true;
@@ -614,57 +668,57 @@ int main(int argc, char **argv) {
     }
 
     if (optind < argc) {
-        fprintf(stderr, "Error: unexpected argument '%s' (--auto takes 2 or 3).\n", argv[optind]);
+        say(stderr, "Error: unexpected argument '%s' (--auto takes 2 or 3).\n", argv[optind]);
         return EXIT_FAILURE;
     }
     if ((by_vidpid + by_addr + (by_path != NULL)) > 1) {
-        fprintf(stderr, "Error: --device, --address and --path cannot be used together.\n");
+        say(stderr, "Error: --device, --address and --path cannot be used together.\n");
         return EXIT_FAILURE;
     }
     if (json && !list_only) {
-        fprintf(stderr, "Error: --json can only be used together with --list.\n");
+        say(stderr, "Error: --json can only be used together with --list.\n");
         return EXIT_FAILURE;
     }
     if (reset && opt_mode) {
-        fprintf(stderr, "Error: --reset and --mode cannot be used together.\n");
+        say(stderr, "Error: --reset and --mode cannot be used together.\n");
         return EXIT_FAILURE;
     }
     if (auto_mode && opt_port) {
-        fprintf(stderr, "Error: --auto and --port cannot be used together.\n");
+        say(stderr, "Error: --auto and --port cannot be used together.\n");
         return EXIT_FAILURE;
     }
     if (auto_mode && auto_usb == 3 && opt_mode) {
-        fprintf(stderr, "Error: --auto=3 sets USB 3.0 hubs (Compliance Mode only); "
+        say(stderr, "Error: --auto=3 sets USB 3.0 hubs (Compliance Mode only); "
                         "use --auto=2 with --mode.\n");
         return EXIT_FAILURE;
     }
     if (auto_mode && auto_usb == 2 && reset) {
-        fprintf(stderr, "Error: --reset is only supported on USB 3.0 hubs; it cannot be used with --auto=2.\n");
+        say(stderr, "Error: --reset is only supported on USB 3.0 hubs; it cannot be used with --auto=2.\n");
         return EXIT_FAILURE;
     }
 
     // Listing only reads descriptors, so it works without root.
     if (!list_only && !dry_run && geteuid() != 0) {
-        fprintf(stderr, "Error: Root privileges required. Please use sudo.\n");
+        say(stderr, "Error: Root privileges required. Please use sudo.\n");
         return EXIT_FAILURE;
     }
 
     int err = libusb_init(&ctx);
     if (err < 0) {
-        fprintf(stderr, "Error: libusb_init failed: %s\n", libusb_strerror(err));
+        say(stderr, "Error: libusb_init failed: %s\n", libusb_strerror(err));
         return EXIT_FAILURE;
     }
 
     ssize_t cnt = libusb_get_device_list(ctx, &dev_list);
     if (cnt < 0) {
-        fprintf(stderr, "Error: cannot list USB devices: %s\n", libusb_strerror((int)cnt));
+        say(stderr, "Error: cannot list USB devices: %s\n", libusb_strerror((int)cnt));
         goto out;
     }
 
     // Collect hubs only: test mode is a hub/port feature
     hubs = calloc(cnt > 0 ? cnt : 1, sizeof(DeviceInfo));
     if (!hubs) {
-        fprintf(stderr, "Error: out of memory.\n");
+        say(stderr, "Error: out of memory.\n");
         goto out;
     }
 
@@ -714,7 +768,7 @@ int main(int argc, char **argv) {
     // Auto mode without a hub selector: the whole system, from the end of the tree
     if (auto_mode && !by_vidpid && !by_addr && !by_path) {
         if (dry_run)
-            printf("DRY-RUN: no control transfer will be sent.\n");
+            say(stdout, "DRY-RUN: no control transfer will be sent.\n");
         if (auto_usb == 2 && !reset)
             warn_shared_controller(hubs, nhubs, NULL);
         if (!confirm_disruption(dev_list, cnt, NULL, 0, auto_usb, assume_yes || dry_run))
@@ -725,15 +779,15 @@ int main(int argc, char **argv) {
         if (failures < 0)
             goto out;
         if (failures > 0) {
-            fprintf(stderr, "\n%d failure(s).\n", failures);
+            say(stderr, "\nFailed: %d hub(s).\n", failures);
             goto out;
         }
         if (dry_run)
-            printf("\nDry run done. Nothing was sent to any hub.\n");
+            say(stdout, "\nDry run done. Nothing was sent to any hub.\n");
         else if (reset)
-            printf("\nDone. The ports were warm-reset; check that the hubs left Compliance Mode.\n");
+            say(stdout, "\nDone. The ports were warm-reset; check that the hubs left Compliance Mode.\n");
         else
-            printf("\nDone. Please reset the system to exit test mode.\n");
+            say(stdout, "\nDone. Please reset the system to exit test mode.\n");
         rc = EXIT_SUCCESS;
         goto out;
     }
@@ -759,7 +813,7 @@ int main(int argc, char **argv) {
     int nports;
 
     if (auto_mode && (usb3 ? 3 : 2) != auto_usb) {
-        fprintf(stderr, "Error: this is a USB %d.0 hub; auto mode is set to USB %d.0 (use -a %d).\n",
+        say(stderr, "Error: this is a USB %d.0 hub; auto mode is set to USB %d.0 (use -a %d).\n",
                 usb3 ? 3 : 2, auto_usb, usb3 ? 3 : 2);
         goto out;
     }
@@ -768,20 +822,20 @@ int main(int argc, char **argv) {
         // Nothing is sent, so the hub is not opened: use the port count from sysfs.
         nports = hubs[selection].ports;
         if (nports < 0) {
-            fprintf(stderr, "Error: cannot read the port count of this hub from sysfs.\n");
+            say(stderr, "Error: cannot read the port count of this hub from sysfs.\n");
             goto out;
         }
-        printf("DRY-RUN: no control transfer will be sent.\n");
+        say(stdout, "DRY-RUN: no control transfer will be sent.\n");
     } else {
         err = libusb_open(hubs[selection].dev, &handle);
         if (err != 0) {
-            fprintf(stderr, "Failed to open device: %s\n", libusb_strerror(err));
+            say(stderr, "Failed to open device: %s\n", libusb_strerror(err));
             goto out;
         }
 
         nports = get_hub_port_count(handle, usb3);
         if (nports < 0) {
-            fprintf(stderr, "Failed to read hub descriptor: %s\n",
+            say(stderr, "Failed to read hub descriptor: %s\n",
                     nports == -1 ? "invalid descriptor" : libusb_strerror(nports));
             goto out;
         }
@@ -789,7 +843,7 @@ int main(int argc, char **argv) {
     printf("Hub reports %d port(s).\n", nports);
 
     if (opt_port > nports) {
-        fprintf(stderr, "Error: port %d is out of range (1-%d).\n", opt_port, nports);
+        say(stderr, "Error: port %d is out of range (1-%d).\n", opt_port, nports);
         goto out;
     }
 
@@ -799,14 +853,14 @@ int main(int argc, char **argv) {
     // Determine Protocol and Mode
     if (reset) {
         if (!usb3) {
-            fprintf(stderr, "Error: --reset is only supported on USB 3.0 hubs. "
+            say(stderr, "Error: --reset is only supported on USB 3.0 hubs. "
                             "A USB 2.0 hub leaves test mode only by a power cycle.\n");
             goto out;
         }
         wValue = FEAT_BH_PORT_RESET;
     } else if (usb3) {
         if (opt_mode)
-            fprintf(stderr, "Note: --mode is ignored for USB 3.0 hubs (Compliance Mode is used).\n");
+            say(stderr, "Note: --mode is ignored for USB 3.0 hubs (Compliance Mode is used).\n");
         test_mode = LINK_COMPLIANCE_MODE;
         wValue = FEAT_PORT_LINK_STATE;
     } else {
@@ -852,16 +906,16 @@ int main(int argc, char **argv) {
     }
 
     if (failures > 0) {
-        fprintf(stderr, "\n%d port(s) failed.\n", failures);
+        say(stderr, "\nFailed: %d port(s).\n", failures);
         goto out;
     }
 
     if (dry_run)
-        printf("\nDry run done. Nothing was sent to the hub.\n");
+        say(stdout, "\nDry run done. Nothing was sent to the hub.\n");
     else if (reset)
-        printf("\nDone. The ports were warm-reset; check that the hub left Compliance Mode.\n");
+        say(stdout, "\nDone. The ports were warm-reset; check that the hub left Compliance Mode.\n");
     else
-        printf("\nDone. Please reset the system to exit test mode.\n");
+        say(stdout, "\nDone. Please reset the system to exit test mode.\n");
     rc = EXIT_SUCCESS;
 
 out:
