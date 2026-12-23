@@ -189,7 +189,7 @@ static bool parse_pair(const char *s, int base, unsigned long max,
 static const struct { const char *text; const char *color; } color_tokens[] = {
     {"Error:", "1;31"}, {"Failed", "1;31"}, {"[FAIL]", "1;31"}, {"[OK]", "1;32"},
     {"Done.", "1;32"}, {"[DRY-RUN]", "36"}, {"DRY-RUN:", "36"}, {"Dry run done.", "36"},
-    {"WARNING:", "1;33"}, {"Note:", "33"}, {"Aborted.", "33"},
+    {"[SKIP]", "33"}, {"WARNING:", "1;33"}, {"Note:", "33"}, {"Aborted.", "33"},
 };
 
 static bool use_color(FILE *f) {
@@ -475,8 +475,10 @@ static int get_hub_port_count(libusb_device_handle *handle, bool usb3) {
 
 // Send SetPortFeature(wValue) to a port; "selector" goes in the high byte of wIndex
 // (test mode / link state, 0 if unused). "what" is printed after the port number.
+// skip_busy: a STALL on a Compliance Mode request is reported as [SKIP], not a failure.
+// xHCI refuses Compliance Mode on a root hub port that has a device connected.
 static int set_port_feature(libusb_device_handle *handle, int port, uint16_t wValue,
-                            int selector, const char *what, bool dry_run) {
+                            int selector, const char *what, bool dry_run, bool skip_busy) {
     // Standard Hub/Port request constants
     uint8_t bmRequestType = 0x23;
     uint8_t bRequest = LIBUSB_REQUEST_SET_FEATURE;
@@ -493,6 +495,10 @@ static int set_port_feature(libusb_device_handle *handle, int port, uint16_t wVa
 
     if (ret >= 0) {
         say(stdout, "  [OK] Port %d %s\n", port, what);
+    } else if (skip_busy && ret == LIBUSB_ERROR_PIPE && wValue == FEAT_PORT_LINK_STATE) {
+        say(stdout, "  [SKIP] Port %d: the host controller refuses Compliance Mode while a device "
+               "is connected\n", port);
+        return 0;
     } else {
         say(stderr, "  [FAIL] Port %d, Error: %s\n", port, libusb_strerror(ret));
     }
@@ -577,7 +583,7 @@ static int run_system(DeviceInfo *hubs, int nhubs, int usb, bool reset, int opt_
 
         describe_request(what, sizeof(what), reset, test_mode);
         for (int p = nports; p >= 1; p--) {
-            if (set_port_feature(handle, p, wValue, test_mode, what, dry_run) < 0)
+            if (set_port_feature(handle, p, wValue, test_mode, what, dry_run, hub->is_root) < 0)
                 failures++;
         }
         if (handle)
@@ -897,11 +903,12 @@ int main(int argc, char **argv) {
     if (auto_mode) {
         printf("Auto-mode: %s ports %d down to 1...\n", reset ? "Resetting" : "Setting", nports);
         for (int p = nports; p >= 1; p--) {
-            if (set_port_feature(handle, p, wValue, test_mode, what, dry_run) < 0)
+            if (set_port_feature(handle, p, wValue, test_mode, what, dry_run,
+                                 hubs[selection].is_root) < 0)
                 failures++;
         }
     } else {
-        if (set_port_feature(handle, target_port, wValue, test_mode, what, dry_run) < 0)
+        if (set_port_feature(handle, target_port, wValue, test_mode, what, dry_run, false) < 0)
             failures++;
     }
 
