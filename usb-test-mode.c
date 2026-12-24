@@ -449,7 +449,7 @@ static int warn_shared_controller(const DeviceInfo *hubs, int nhubs, const Devic
             say(stdout, "\nWARNING: a USB 2.0 test mode on a root hub halts its whole host controller.\n");
         printf("  - %s (Bus %03u) shares its controller with USB 3.0 Bus %03u: Compliance Mode set\n"
                "    there is lost and that bus stops responding until the system is reset.\n",
-               hubs[i].path, hubs[i].bus, bus3);
+               hubs[i].path, hubs[i].bus, (unsigned)bus3);
     }
     if (shared)
         printf("  Test USB 3.0 and USB 2.0 in separate runs, resetting the system in between.\n");
